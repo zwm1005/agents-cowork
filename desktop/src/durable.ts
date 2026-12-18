@@ -1,6 +1,14 @@
-import mqtt, { type MqttClient } from 'mqtt'
+import { SignalChannel } from './signal-channel'
 import { z } from 'zod'
-import { cleanID, peerID, taskID, directory, type SavedRoom, type Directory } from './protocol'
+import {
+  cleanID,
+  peerID,
+  taskID,
+  directory,
+  type SavedRoom,
+  type Directory,
+  type Network,
+} from './protocol'
 import { valid } from './membership'
 export { keys, valid, createRoom, admit, welcome, verifyLocal } from './membership'
 
@@ -25,7 +33,7 @@ export type Rendezvous = { device: string; listen: boolean; secret: string; anno
 
 // 公共信令仅用于发现。每条 WebRTC 链路的握手凭据由双方设备密钥和本轮随机数派生。
 export class Discovery {
-  private client?: MqttClient
+  private client?: SignalChannel
   private subscribed = false
   lastOnline = 0
   get connected() {
@@ -36,7 +44,6 @@ export class Discovery {
   private identity!: CryptoKey
   private epoch = cleanID()
   private timer = 0
-  private retry = 0
   private stopped = false
   private queue = Promise.resolve()
   private seen = new Map<string, { epoch: string; at: number }>()
@@ -44,11 +51,11 @@ export class Discovery {
   private queued = 0
   constructor(
     private room: () => SavedRoom,
-    private broker: string,
+    private net: Network,
     private upgrade: (d: Directory) => Promise<void>,
     private busy: (device: string) => boolean,
     private dial: (r: Rendezvous) => void,
-    private status: (text: string) => void,
+    private status: (text: string, needsLogin?: boolean) => void,
     private changedEpoch: (device: string) => void
   ) {}
   async start() {
@@ -66,66 +73,38 @@ export class Discovery {
     if (this.stopped) {
       return
     }
-    const client = (this.client = mqtt.connect(this.broker, {
-      protocolVersion: 5,
-      clientId: 'tp-' + cleanID().slice(0, 18),
-      clean: true,
-      keepalive: 20,
-      timerVariant: 'native',
-      connectTimeout: 10000,
-      reconnectPeriod: 4000,
-      resubscribe: false,
-    }))
-    const disconnected = () => {
-      if (this.subscribed) {
-        this.lastOnline = Date.now()
+    this.client = new SignalChannel(
+      this.net,
+      { kind: 'discover', topic: this.topic },
+      {
+        ready: () => {
+          this.subscribed = true
+          this.lastOnline = Date.now()
+          this.status('')
+          this.publish()
+        },
+        unavailable: (reason, needsLogin) => {
+          if (this.subscribed) {
+            this.lastOnline = Date.now()
+          }
+          this.subscribed = false
+          this.status(reason + '。已连通的成员可以继续协作', needsLogin)
+        },
+        message: (raw) => {
+          if (this.queued >= 24) {
+            return
+          }
+          this.queued++
+          this.queue = this.queue
+            .then(() => this.receive(raw))
+            .catch(() => {})
+            .finally(() => {
+              this.queued--
+            })
+        },
       }
-      this.subscribed = false
-      if (!this.stopped) {
-        this.status('正在重新连接群信令，已连通的成员可以继续协作')
-      }
-    }
-    client.on('error', disconnected)
-    client.on('close', disconnected)
-    const subscribe = () => {
-      clearTimeout(this.retry)
-      if (this.stopped || !client.connected) {
-        return
-      }
-      client.subscribe(this.topic, { qos: 0 }, (err, grants) => {
-        if (this.stopped) {
-          return
-        }
-        if (err || !grants?.length || grants[0].qos > 1) {
-          this.status('正在重试群信令，请检查网络设置')
-          this.retry = window.setTimeout(subscribe, 8000)
-          return
-        }
-        this.subscribed = true
-        this.lastOnline = Date.now()
-        this.status('')
-        this.publish()
-      })
-    }
-    client.on('connect', subscribe)
-    client.on('message', (topic, bytes, packet) => {
-      if (
-        topic !== this.topic ||
-        this.stopped ||
-        packet.retain ||
-        bytes.length > 10000 ||
-        this.queued >= 24
-      ) {
-        return
-      }
-      this.queued++
-      this.queue = this.queue
-        .then(() => this.receive(bytes.toString()))
-        .catch(() => {})
-        .finally(() => {
-          this.queued--
-        })
-    })
+    )
+    void this.client.start()
     this.timer = window.setInterval(() => this.publish(), 6000)
   }
   publish(offer?: Offer) {
@@ -153,11 +132,7 @@ export class Discovery {
       payload
     )
     if (!this.stopped && c.connected) {
-      c.publish(this.topic, encode(iv) + encode(encrypted), {
-        qos: 0,
-        retain: false,
-        properties: { messageExpiryInterval: 12 },
-      })
+      await c.publish(encode(iv) + encode(encrypted))
     }
   }
   online(device: string) {
@@ -258,7 +233,6 @@ export class Discovery {
   stop() {
     this.stopped = true
     clearInterval(this.timer)
-    clearTimeout(this.retry)
-    this.client?.end(true)
+    this.client?.stop()
   }
 }

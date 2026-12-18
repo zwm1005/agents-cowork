@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { configSchema, defaults, usesTeamRelay, type Network } from './protocol'
+import { configSchema, defaults, officialNetwork, usesTeamRelay, type Network } from './protocol'
 
 type Storage = {
   isEncryptionAvailable(): boolean
@@ -12,6 +12,10 @@ const savedNetwork = z.object({
   ...configSchema.shape,
   username: configSchema.shape.username.catch(''),
 })
+export const storedSelfHosted = z.object({
+  net: savedNetwork.extend({ password: z.literal(''), official: z.literal(false).optional() }),
+  encrypted: z.string(),
+})
 
 export function restoreNetwork(
   input: { net?: Partial<Network>; encrypted?: unknown },
@@ -22,6 +26,11 @@ export function restoreNetwork(
     throw Error('无法读取已保存的连接地址或中继模式。请保留本机数据，联系管理员检查连接配置。')
   }
   const disk = saved.data
+  if (disk.official) {
+    // 官方服务地址及短期凭据仅来自当前主进程，不会解密或复用原先的私有中继密码。
+    const official = officialNetwork(disk.relayOnly)
+    return { net: official, disk: official, encrypted: '', warning: undefined }
+  }
   const sealed = typeof input.encrypted === 'string' ? input.encrypted : ''
   const encrypted = disk.username ? sealed : ''
   if (encrypted) {

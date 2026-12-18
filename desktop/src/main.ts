@@ -25,7 +25,8 @@ import {
 } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import type { Observation } from './tasks/model'
-import { restoreNetwork } from './relay-settings'
+import { restoreNetwork, storedSelfHosted } from './relay-settings'
+import { CloudClient } from './cloud-client'
 import { watchLaunch } from './updates/launch'
 import { UpdateClient } from './updates/client'
 import type { Selection, UpdateStore } from './updates/store'
@@ -69,7 +70,9 @@ import {
   configSchema,
   namesFor,
   defaults,
+  officialNetwork,
 } from './protocol'
+declare const __CLOUD_ORIGIN__: string
 const development = !app.isPackaged
 // 仅隔离的 macOS 测试进程静默渲染，正常启动和内部发行包保持原行为。
 const quietMacTest = development && process.platform === 'darwin' && !!process.env.DESK_TEST_HOME
@@ -444,6 +447,28 @@ function watchNetwork() {
 }
 let net: Network
 let diskNet: Network
+let previousSelfHosted: z.infer<typeof storedSelfHosted> | undefined
+const origin =
+  development && process.env.ACW_CLOUD
+    ? process.env.ACW_CLOUD
+    : typeof __CLOUD_ORIGIN__ === 'string'
+      ? __CLOUD_ORIGIN__
+      : ''
+const cloud = new CloudClient({
+  origin,
+  directory: data,
+  vault:
+    development && process.env.DESK_TEST_HOME && process.env.DESK_TEST_VAULT
+      ? {
+          isEncryptionAvailable: () => true,
+          encryptString: (value) => codec().seal(value),
+          decryptString: (value) => codec().open(value),
+        }
+      : safeStorage,
+  enabled: () => !!net?.official && !quitting,
+  open: (url) => shell.openExternal(url),
+  local: development,
+})
 let relayWarning: string | undefined
 let encrypted = ''
 function write(path: string, s: string) {
@@ -458,6 +483,7 @@ function save(nextAutomaticUpdates = automaticUpdates) {
       profile,
       net: diskNet,
       encrypted,
+      previousSelfHosted,
       mcpOptOut,
       codexApp,
       notifications,
@@ -475,8 +501,8 @@ function initialize() {
     }
   }
   profile = { device: randomBytes(4).toString('hex').toUpperCase() }
-  net = { ...defaults }
-  diskNet = { ...defaults }
+  net = origin ? officialNetwork() : { ...defaults }
+  diskNet = { ...net }
   if (existsSync(settings)) {
     const stored = JSON.parse(readFileSync(settings, 'utf8'))
     notifications = stored.notifications !== false
@@ -494,6 +520,9 @@ function initialize() {
     diskNet = restored.disk
     encrypted = restored.encrypted
     relayWarning = restored.warning
+    if (net.official && stored.previousSelfHosted) {
+      previousSelfHosted = storedSelfHosted.parse(stored.previousSelfHosted)
+    }
     // 不在试启动中覆盖此前可用的设置。首次安装仍需在创建群之前持久化设备身份。
     return
   }
@@ -997,11 +1026,19 @@ function handlers() {
     app.relaunch()
     app.quit()
   })
-  register('settings', () => ({
+  register('settings', (restoreSelfHosted) => ({
     version: release.version,
     openPhone: !!phoneAdmin && process.argv.includes('--phone-pairing'),
     profile: { device: profile.device },
     net,
+    // 仅在用户主动切回时访问原来的系统密钥，不为官方服务加载自建密码。
+    selfHosted:
+      restoreSelfHosted === true && net.official && previousSelfHosted
+        ? (() => {
+            const saved = restoreNetwork(previousSelfHosted, safeStorage)
+            return { net: saved.net, warning: saved.warning }
+          })()
+        : undefined,
     relayWarning,
     windowsCodex,
     codexApp: process.platform === 'darwin' ? (codexApp ?? null) : undefined,
@@ -1014,17 +1051,56 @@ function handlers() {
     }
     await shell.openExternal(url.href)
   })
+  register('cloud-status', (refresh) => cloud.status(refresh === true))
+  register('cloud-login', () => cloud.login())
+  register('cloud-logout', () => {
+    if (connectedRooms.size) {
+      throw Error('请先暂离所有群，再退出账号')
+    }
+    return cloud.logout()
+  })
+  register('cloud-signal', (request) => cloud.signal(request))
+  register('cloud-turn', () => cloud.turn())
   register('saveNet', (raw) => {
     const next = configSchema.parse(raw)
+    if (next.official && !origin) {
+      throw Error('此版本未配置官方服务')
+    }
+    if (!!next.official !== !!net.official || next.broker !== net.broker) {
+      if (connectedRooms.size) {
+        throw Error('切换服务前请先暂离所有群')
+      }
+      cloud.suspend()
+    }
     let sealed = ''
     if (next.password && safeStorage.isEncryptionAvailable()) {
       sealed = safeStorage.encryptString(next.password).toString('base64')
     }
+    const previous = { net, diskNet, encrypted, previousSelfHosted }
+    if (next.official && !net.official) {
+      previousSelfHosted = storedSelfHosted.parse({ net: diskNet, encrypted })
+    } else if (!next.official) {
+      const old = previousSelfHosted ?? { net: diskNet, encrypted }
+      if (
+        old.encrypted &&
+        !sealed &&
+        old.net.turn === next.turn &&
+        restoreNetwork(old, safeStorage).warning
+      ) {
+        throw Error('原中继密码仍被锁定，请先解锁或重新填写')
+      }
+      previousSelfHosted = undefined
+    }
     net = next
     diskNet = { ...next, username: sealed ? next.username : '', password: '' }
     encrypted = sealed
+    try {
+      save()
+    } catch (e) {
+      ;({ net, diskNet, encrypted, previousSelfHosted } = previous)
+      throw e
+    }
     relayWarning = undefined
-    save()
     return !net.password || !!sealed
   })
   register('mcpState', () => dispatchHost.mcpState())

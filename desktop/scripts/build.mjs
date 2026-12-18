@@ -9,6 +9,15 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 
+// 发布包只允许嵌入公开的 HTTPS 站点根地址。开发环境的回环服务不写入程序配置。
+const cloudOrigin = process.env.ACW_CLOUD_ORIGIN || ''
+if (
+  cloudOrigin &&
+  (!cloudOrigin.startsWith('https://') || new URL(cloudOrigin).origin !== cloudOrigin)
+) {
+  throw Error('ACW_CLOUD_ORIGIN 必须为公开 HTTPS 站点根地址，不含路径、账号或查询参数')
+}
+
 mkdirSync('build', { recursive: true })
 mkdirSync('runtime', { recursive: true })
 await build({
@@ -39,6 +48,7 @@ for (const name of ['updates/bootstrap', 'main', 'preload', 'dispatch-mcp', 'vie
       __UPDATES__: 'null',
       __TEAM_RELAY__: 'null',
       __HAS_TEAM_RELAY__: 'false',
+      __CLOUD_ORIGIN__: JSON.stringify(cloudOrigin),
     },
     legalComments: 'eof',
     minify: true,
@@ -51,11 +61,21 @@ for (const name of ['updates/bootstrap', 'main', 'preload', 'dispatch-mcp', 'vie
 copyFileSync('build/dispatch-mcp.cjs', 'runtime/dispatch-mcp.cjs')
 copyFileSync('assets/icon.png', 'build/tray.png')
 copyFileSync('assets/mark.svg', 'build/mark.svg')
-copyFileSync('src/index.html', 'build/index.html')
+const devEndpoint = process.env.ACW_CLOUD || ''
+if (!cloudOrigin && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(devEndpoint)) {
+  const ws = new URL(devEndpoint).origin.replace('http:', 'ws:')
+  writeFileSync(
+    'build/index.html',
+    readFileSync('src/index.html', 'utf8').replace(
+      'connect-src wss:;',
+      'connect-src wss: ' + ws + ';'
+    )
+  )
+} else {
+  copyFileSync('src/index.html', 'build/index.html')
+}
 copyFileSync('../LICENSE', 'build/LICENSE.txt')
-const blocks = [
-  'Agents CoWork • AGPL-3.0-only\nhttps://github.com/zwm1005/agents-cowork',
-]
+const blocks = ['Agents CoWork • AGPL-3.0-only\nhttps://github.com/zwm1005/agents-cowork']
 for (const [folder, pkg] of Object.entries(
   JSON.parse(readFileSync('package-lock.json')).packages
 )) {

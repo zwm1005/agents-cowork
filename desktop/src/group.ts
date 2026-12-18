@@ -1,5 +1,5 @@
 import { progressInfo } from './tasks/activity'
-import mqtt, { type MqttClient } from 'mqtt'
+import { SignalChannel } from './signal-channel'
 import { Link } from './link'
 import { inboxPage, type InboxRow } from './reception'
 import {
@@ -40,6 +40,7 @@ export type GroupInfo = {
   code?: string
   until?: number
   notice: string
+  needsLogin?: boolean
   invitationNotice?: string
   verify?: string
   ready: boolean
@@ -71,8 +72,10 @@ export class Group {
   private lastPulse = Date.now()
   private serial = Promise.resolve()
   private signalNotice = ''
+  private signalLogin = false
+  private loginPeers = new Set<string>()
   private pendingKey?: Awaited<ReturnType<typeof keys>>
-  private lobby?: MqttClient
+  private lobby?: SignalChannel
   private upstream?: Link
   private enrolling = false
   private stopped = false
@@ -91,7 +94,7 @@ export class Group {
     readonly name: string,
     readonly owner: boolean,
     private changed: (state: GroupInfo) => void,
-    private ended: (reason: string) => void,
+    private ended: (reason: string, needsLogin?: boolean) => void,
     private receive: (m: Frame, peer: string) => void,
     private localState: () => Promise<McpState>,
     private persist: (room: SavedRoom, activate: boolean) => Promise<void>,
@@ -210,6 +213,7 @@ export class Group {
       pending,
       roomId: this.record?.id,
       notice: this.signalNotice || this.notice,
+      needsLogin: this.signalLogin || this.loginPeers.size > 0,
       invitationNotice: this.invitationNotice,
       code: this.code,
       until: this.until,
@@ -325,7 +329,12 @@ export class Group {
     return this.record?.id
   }
   retryPending(net: Network) {
-    if (this.stopped || !this.record || net.broker !== this.net.broker) {
+    if (
+      this.stopped ||
+      !this.record ||
+      net.broker !== this.net.broker ||
+      !!net.official !== !!this.net.official
+    ) {
       return
     }
     this.net = net
@@ -371,7 +380,7 @@ export class Group {
   private async discover() {
     this.discovery = new Discovery(
       () => this.record!,
-      this.net.broker,
+      this.net,
       (directory) =>
         this.queueChange(async () => {
           if (this.stopped) {
@@ -384,8 +393,9 @@ export class Group {
         }),
       (device) => this.mesh.has(device),
       (r) => this.connectPeer(r),
-      (msg) => {
+      (msg, needsLogin) => {
         this.signalNotice = msg
+        this.signalLogin = !!needsLogin
         this.refresh()
       },
       (device) => {
@@ -399,7 +409,7 @@ export class Group {
   }
   async invite(pin?: string) {
     const code = this.owner ? makeCode() : normalize(pin ?? '')
-    this.lobby?.end(true)
+    this.lobby?.stop()
     clearTimeout(this.expiry)
     this.code = undefined
     if (this.owner) {
@@ -412,102 +422,80 @@ export class Group {
     if (this.stopped) {
       return
     }
-    const client = (this.lobby = mqtt.connect(this.net.broker, {
-      protocolVersion: 5,
-      keepalive: 20,
-      reconnectPeriod: 0,
-      connectTimeout: 12000,
-      clean: true,
-      clientId: 'tg-' + cleanID().slice(0, 18),
-      timerVariant: 'native',
-    }))
+    const nonce = cleanID()
+    const topic = root + (this.owner ? '/host' : '/join')
+    const seen = new Set<string>()
     const valid = () => !this.stopped && this.lobby === client
-    const stop = (reason: string) => {
+    const stop = (reason: string, needsLogin = false) => {
       if (!valid()) {
         return
       }
       this.lobby = undefined
-      client.end(true)
+      client.stop()
       this.code = undefined
       if (!this.owner) {
-        this.close(reason)
+        this.close(reason, needsLogin)
       } else {
         this.invitationNotice = reason
         this.refresh()
       }
     }
-    const nonce = cleanID()
-    const topic = root + (this.owner ? '/host' : '/join')
     const publish = (id: string) => {
       if (valid()) {
-        client.publish(root + (this.owner ? '/join' : '/host'), id, {
-          qos: 1,
-          retain: false,
-          properties: { messageExpiryInterval: 15 },
-        })
+        void client.publish(id).catch(() => stop('发送邀请失败，请重新邀请'))
       }
     }
-    client.on('error', () =>
-      stop(this.owner ? '邀请通道已关闭，原群成员将自动重连' : '群码通道不可用，请重新连接')
-    )
-    client.on('close', () => stop(this.owner ? '邀请已结束，原群成员无需重新入群' : '群码已失效'))
-    client.once('connect', () => {
-      client.subscribe(topic, { qos: 1 }, (error, grants) => {
-        if (!valid()) {
-          return
-        }
-        if (error || !grants?.length || grants[0].qos > 1) {
-          stop('信令服务拒绝群码订阅')
-          return
-        }
-        const ttl = this.owner ? 600000 : 16000
-        this.expiry = window.setTimeout(
-          () =>
-            stop(
-              this.owner ? '群码已过期，仅邀请新成员时需要新码' : '没有收到群主回应，请核对群码'
-            ),
-          ttl
-        )
-        if (this.owner) {
-          this.code = code
-          this.until = Date.now() + ttl
-          this.invitationNotice = ''
-          this.refresh()
-        } else {
-          publish(nonce)
-        }
-      })
-    })
-    const seen = new Set<string>()
-    client.on('message', async (subject, buf, pkt) => {
-      if (!valid() || subject !== topic || pkt.retain || buf.length !== 32) {
-        return
+    const client = (this.lobby = new SignalChannel(
+      this.net,
+      { kind: 'invite', topic },
+      {
+        unavailable: stop,
+        ready: () => {
+          const ttl = this.owner ? 600000 : 16000
+          this.expiry = window.setTimeout(
+            () =>
+              stop(
+                this.owner ? '群码已过期，仅邀请新成员时需要新码' : '没有收到群主回应，请核对群码'
+              ),
+            ttl
+          )
+          if (this.owner) {
+            this.code = code
+            this.until = Date.now() + ttl
+            this.invitationNotice = ''
+            this.refresh()
+          } else {
+            publish(nonce)
+          }
+        },
+        message: async (id) => {
+          if (
+            !taskID.safeParse(id).success ||
+            seen.has(id) ||
+            seen.size >= 128 ||
+            (!this.owner && id !== nonce)
+          ) {
+            return
+          }
+          seen.add(id)
+          const secret = (await digest('join.v2|' + code + '|' + id)).slice(0, 32)
+          if (!valid()) {
+            return
+          }
+          if (this.owner) {
+            if (this.requests.size < 8) {
+              this.waitForGuest(id, secret, () => publish(id))
+            }
+          } else {
+            this.lobby = undefined
+            client.stop()
+            clearTimeout(this.expiry)
+            this.joinHost(secret)
+          }
+        },
       }
-      const id = buf.toString()
-      if (
-        !taskID.safeParse(id).success ||
-        seen.has(id) ||
-        seen.size >= 128 ||
-        (!this.owner && id !== nonce)
-      ) {
-        return
-      }
-      seen.add(id)
-      const secret = (await digest('join.v2|' + code + '|' + id)).slice(0, 32)
-      if (!valid()) {
-        return
-      }
-      if (this.owner) {
-        if (this.requests.size < 8) {
-          this.waitForGuest(id, secret, () => publish(id))
-        }
-      } else {
-        this.lobby = undefined
-        client.end(true)
-        clearTimeout(this.expiry)
-        this.joinHost(secret)
-      }
-    })
+    ))
+    void client.start()
   }
   private waitForGuest(id: string, secret: string, ready: () => void) {
     let approved: Approval | undefined
@@ -633,7 +621,7 @@ export class Group {
           })
         } else if (st.phase === 'offline') {
           if (!this.record && !this.enrolling) {
-            this.close(st.info)
+            this.close(st.info, st.needsLogin)
           }
         } else if (st.phase !== 'ready') {
           this.notice = st.info
@@ -761,6 +749,7 @@ export class Group {
             return
           }
           this.connections.set(device, st.route ?? 'WebRTC')
+          this.loginPeers.delete(device)
           if (!this.peers.has(device)) {
             this.attach(device, line)
           } else {
@@ -771,6 +760,11 @@ export class Group {
           clearTimeout(timeout)
           this.mesh.delete(device)
           this.connections.set(device, st.info)
+          if (st.needsLogin) {
+            this.loginPeers.add(device)
+          } else {
+            this.loginPeers.delete(device)
+          }
           this.drop(device, line)
           this.refresh()
           this.discovery?.publish()
@@ -790,7 +784,7 @@ export class Group {
     }
     return peer.line.send(m)
   }
-  close(reason = '已暂离协作群') {
+  close(reason = '已暂离协作群', needsLogin = false) {
     if (this.stopped) {
       return
     }
@@ -799,7 +793,7 @@ export class Group {
     clearTimeout(this.expiry)
     clearInterval(this.timer)
     clearTimeout(this.recovery)
-    this.lobby?.end(true)
+    this.lobby?.stop()
     this.upstream?.close()
     for (const { line } of [...this.requests.values(), ...this.peers.values()]) {
       line.close()
@@ -808,7 +802,7 @@ export class Group {
       line.close()
     }
     this.peers.clear()
-    this.ended(reason)
+    this.ended(reason, needsLogin)
   }
   handle(q: Query, items: Item[], post: (m: Outgoing, peer: string) => void): Reply {
     if (!this.members.has(this.self)) {

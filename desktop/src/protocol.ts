@@ -206,9 +206,14 @@ export const defaults = {
   password: '',
   relayOnly: false,
 }
-export type Network = typeof defaults
+// 省略 official 的旧配置始终按自托管读取，不能仅凭地址相同切换到官方服务。
+export type Network = typeof defaults & { official?: boolean }
+export function officialNetwork(relayOnly = false): Network {
+  return { ...defaults, official: true, relayOnly }
+}
 export type Session = {
   phase: 'offline' | 'connecting' | 'waiting' | 'review' | 'linking' | 'ready'
+  needsLogin?: boolean
   webrtc?: boolean
   info: string
   until?: number
@@ -237,6 +242,7 @@ declare const __HAS_TEAM_RELAY__: boolean
 export const hasTeamRelay = typeof __HAS_TEAM_RELAY__ !== 'undefined' && __HAS_TEAM_RELAY__
 export function usesTeamRelay(v: Network) {
   return (
+    !v.official &&
     hasTeamRelay &&
     !v.username &&
     !v.password &&
@@ -247,6 +253,7 @@ export function usesTeamRelay(v: Network) {
 }
 export const configSchema = z
   .strictObject({
+    official: z.boolean().optional(),
     broker: z
       .string()
       .max(240)
@@ -257,8 +264,14 @@ export const configSchema = z
     password: z.string().max(512),
     relayOnly: z.boolean(),
   })
-  .refine(
-    (v) => !!v.username === !!v.password && (!v.relayOnly || !!v.password || usesTeamRelay(v))
+  .refine((v) =>
+    v.official
+      ? !v.username &&
+        !v.password &&
+        v.broker === defaults.broker &&
+        v.stun === defaults.stun &&
+        v.turn === defaults.turn
+      : !!v.username === !!v.password && (!v.relayOnly || !!v.password || usesTeamRelay(v))
   )
 export const autoInput = z.strictObject({
   room: taskID,
@@ -328,6 +341,7 @@ export type DshView =
   | { kind: 'error'; message: string }
 
 export type Bridge = {
+  cloud: import('./cloud-types').CloudBridge
   incomingAgent(action: import('./a2a/desktop').Action): Promise<import('./a2a/desktop').PanelState>
   dshBrowse: (query: z.infer<typeof dshBrowse>) => Promise<DshView>
   phoneEnable: () => Promise<boolean>
@@ -380,10 +394,11 @@ export type Bridge = {
   checkUpdate: (version?: string) => Promise<UpdateState>
   restartForUpdate: () => Promise<void>
   onUpdate: (cb: (state: UpdateState) => void) => () => void
-  settings: () => Promise<{
+  settings: (restoreSelfHosted?: boolean) => Promise<{
     version: string
     profile: Profile
     net: Network
+    selfHosted?: { net: Network; warning?: string }
     relayWarning?: string
     windowsCodex?: boolean
     codexApp?: string | null

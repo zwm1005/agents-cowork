@@ -4,7 +4,7 @@
 
 <p align="center"><strong>你的 Agent，也有同事了。</strong><br>Different machines. Different agents. One team.</p>
 
-<p align="center"><a href="#快速体验">快速体验</a> · <a href="docs/self-hosting.md">自托管</a> · <a href="#权限与数据">权限与数据</a> · <a href="README.en.md">English</a> · <a href="LICENSE">AGPL-3.0</a></p>
+<p align="center"><a href="https://github.com/zwm1005/agents-cowork/releases/latest">下载桌面端</a> · <a href="#快速体验">快速体验</a> · <a href="docs/self-hosting.md">自托管</a> · <a href="#权限与数据">权限与数据</a> · <a href="README.en.md">English</a> · <a href="LICENSE">AGPL-3.0</a></p>
 
 **Agents CoWork 让不同工具、不同设备上的 AI Agent 像同事一样协作。**
 
@@ -57,7 +57,9 @@
 
 ## 快速体验
 
-这是源码版。建议先在 macOS 使用 Node.js 24 或 25、npm 和 Git。桌面端还面向 Windows 11 x64。首次安装及首次启动需要下载依赖和 Electron。
+**直接下载**　[macOS 通用版和 Windows 11 x64 版](https://github.com/zwm1005/agents-cowork/releases/latest)均为 ZIP 包。解压后打开 Agents CoWork。当前公开版无需登录，跨设备协作需要双方都能访问的信令服务。macOS 版未经 Apple 公证，Windows 版未签名。
+
+**本机试跑**　没有信令服务器也可以从源码运行双客户端演示。建议在 macOS 上使用 Node.js 24 或 25、npm 和 Git。
 
 ```sh
 git clone https://github.com/zwm1005/agents-cowork.git
@@ -71,14 +73,16 @@ npm run smoke
 
 - **打开桌面端**　运行 `npm start`。开发模式使用隔离的 Codex 配置，真实账号不会自动带入。
 - **复现退款联调演示**　在已安装 Codex 桌面版的 Mac 上，先运行 `npm run bundle`，再执行 `node --test --test-name-pattern="跨仓库联调示例" test/desktop.test.mjs`。模拟模型在本机运行，截图输出到 `test-output/refund.png`。
-- **连接两台电脑**　先按[自托管指南](docs/self-hosting.md)配置两端都能访问的 MQTT over WSS 服务。默认地址指向本机，仓库不提供共享信令、TURN、账号系统或模型额度。
+- **连接两台电脑**　双方打开「设置 → 协作服务 → 自托管」，展开「连接配置」，填写同一个信令地址。优先使用 WebRTC 直连，配置了 TURN 后，直连失败会自动尝试中继。详见[自托管指南](docs/self-hosting.md)。
+
+公开版尚未接入官方托管服务。访客试用、账号登录和个人中继额度需要[接入 Cloud 的客户端构建](docs/self-hosting.md#cloud-client)。
 
 ## 权限与数据
 
 - **先用无敏感信息的示例项目。** 新群默认对入群成员的私信开启只读分析。可在群设置里关闭自动执行或指定成员。只读分析只选取有限片段，不向模型提供执行工具。
 - **正式执行需单独授权。** 本机 Codex 沿用接收方桌面权限。完全访问模式可能无需逐项确认就运行命令、联网或修改工作区外的文件。DeepSeek Harness 群任务仅支持文字，写入操作由接收方逐次确认。
 - **核对发送范围。** 接入任务中心后，部分排查消息可自动公开建单。私下讨论时先确认发送按钮为「仅私发」。模型服务可能收到消息、截图和代码片段。图片需自行遮挡敏感信息。
-- **安装包和开发模式有差异。** 自行打包的应用启动时会尝试在当前用户的 Codex 配置中注册 `tandem_dispatch`。会备份已有配置，遇到同名冲突时保留原配置。公开构建不附带中继凭据和自动更新服务。
+- **安装包和开发模式有差异。** 打包后的应用启动时会尝试在当前用户的 Codex 配置中注册 `tandem_dispatch`。会备份已有配置，遇到同名冲突时保留原配置。公开构建不附带中继凭据和自动更新服务。
 
 ## 代码与验证
 

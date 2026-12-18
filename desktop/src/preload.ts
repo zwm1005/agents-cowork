@@ -2,6 +2,13 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { Bridge } from './protocol'
 import type { DispatchEvent } from './dispatch'
 const api: Bridge = {
+  cloud: {
+    status: (refresh) => ipcRenderer.invoke('cloud-status', refresh),
+    login: () => ipcRenderer.invoke('cloud-login'),
+    logout: () => ipcRenderer.invoke('cloud-logout'),
+    signal: (request) => ipcRenderer.invoke('cloud-signal', request),
+    turn: () => ipcRenderer.invoke('cloud-turn'),
+  },
   incomingAgent: (action) => ipcRenderer.invoke('incomingAgent', action),
   phoneEnable: () => ipcRenderer.invoke('phone-enable'),
   phoneInvite: (rotate) => ipcRenderer.invoke('phone-invite', rotate),
@@ -87,7 +94,7 @@ const api: Bridge = {
       ipcRenderer.off('updateChange', listener)
     }
   },
-  settings: () => ipcRenderer.invoke('settings'),
+  settings: (restoreSelfHosted) => ipcRenderer.invoke('settings', restoreSelfHosted),
   saveNet: (d) => ipcRenderer.invoke('saveNet', d),
   copy: (value) => ipcRenderer.invoke('copy', value),
   openMessageLink: (url) => ipcRenderer.invoke('openMessageLink', url),

@@ -25,8 +25,9 @@ import {
 } from '@phosphor-icons/react'
 import { DshPicker } from './dsh-picker'
 import { AutoClient } from './auto-client'
-import { sourceUrl } from './services'
+import { services, sourceUrl } from './services'
 import { useUpdates } from './updates/view'
+import { AccountButton, ServiceSettings, useServiceAccount } from './service-account'
 import { AgentSettings } from './a2a/view'
 import { AgentActivity, useWork } from './tasks/work-view'
 import { directRequest } from './tasks/intake'
@@ -49,6 +50,7 @@ import {
   cleanID,
   configSchema,
   defaults,
+  officialNetwork,
 } from './protocol'
 import { probeRelay, withRelayDefaults } from './link'
 import { Outbox, waiting } from './outbox'
@@ -147,6 +149,7 @@ function App({
   const profile = initial
   const [config, setConfig] = useState(net)
   const [relayNote, setRelayNote] = useState(relayWarning)
+  const [selfHostedWarning, setSelfHostedWarning] = useState<string>()
   const [edit, setEdit] = useState(net)
   const connectionFields = useRef<HTMLDetailsElement>(null)
   const [customRelay, setCustomRelay] = useState(false)
@@ -283,7 +286,9 @@ function App({
   }, [allRows, filter, limit])
   const pending = useMemo(() => items.filter(waiting), [items])
   const archiveStatus = useArchive(desktop, room, items)
-  const work = useWork(desktop, room?.ready ? room.roomId : undefined, items)
+  // 官方信令与任务中心独立部署。未启用任务中心时也不轮询或显示离线提示。
+  const workEnabled = !config.official || !!services.tasks
+  const work = useWork(desktop, room?.ready && workEnabled ? room.roomId : undefined, items)
   const [saved, setSaved] = useState<RoomCard[]>([])
   const [forget, setForget] = useState<RoomCard>()
   const [storageError, setStorageError] = useState(false)
@@ -443,6 +448,8 @@ function App({
   }
   const [alias, setAlias] = useState(() => localStorage.getItem('tandem.alias') || '')
   const [pin, setPin] = useState('')
+  const [joinOnly, setJoinOnly] = useState(false)
+  const pendingJoin = useRef<{ code: string; until: number } | undefined>(undefined)
   const composer = useRef<HTMLTextAreaElement>(null)
   const list = useRef<Item[]>([])
   const [registration, setRegistration] = useState<Registration>()
@@ -540,7 +547,55 @@ function App({
     setNotice(v)
     timer.current = window.setTimeout(() => setNotice(''), 3200)
   }
+  const serviceLocked = !offline || connected.current.size > 0
+  const account = useServiceAccount(
+    !!config.official,
+    modal === 'net',
+    () => {
+      for (const runtime of connected.current.values()) {
+        runtime.group.recover(true)
+      }
+      const pending = pendingJoin.current
+      pendingJoin.current = undefined
+      if (s.needsLogin && pending && pending.until > Date.now() && offline && !modal && !busy) {
+        startGroup(false, undefined, true, pending.code)
+      }
+    },
+    flash
+  )
+  async function chooseService(official: boolean) {
+    if (serviceLocked || account.pending || busy || official === !!edit.official) {
+      return
+    }
+    setDiagnosis([])
+    setNote('')
+    setCustomRelay(false)
+    setSelfHostedWarning(undefined)
+    if (official === !!config.official) {
+      setEdit(config)
+    } else if (official) {
+      setEdit(officialNetwork(edit.relayOnly))
+    } else {
+      setBusy(true)
+      try {
+        const { selfHosted } = await desktop.settings(true)
+        setEdit(selfHosted?.net ?? { ...defaults, relayOnly: edit.relayOnly })
+        setSelfHostedWarning(selfHosted?.warning)
+      } catch {
+        setNote('无法读取原自建配置，请检查系统安全存储')
+        return
+      } finally {
+        setBusy(false)
+      }
+    }
+    if (connectionFields.current) {
+      connectionFields.current.open = !official
+    }
+  }
   function dialog(mode: typeof modal, t?: Item) {
+    if (mode === 'group') {
+      pendingJoin.current = undefined
+    }
     if (mode === 'net' && modal !== 'net') {
       // 首次绘制时就清掉已取消的设置，避免短暂显示上一次未保存的选择。
       setRegistration(undefined)
@@ -554,9 +609,11 @@ function App({
     setTarget(t)
     setNote('')
     setPin('')
+    setJoinOnly(false)
     setTitle('')
     setEdit(config)
     setCustomRelay(false)
+    setSelfHostedWarning(undefined)
     setReport('')
     setAsk(false)
   }
@@ -784,7 +841,7 @@ function App({
       sendBack({ type: 'ack', for: m.type, project: m.project, id: m.id })
     }
   }
-  function startGroup(host: boolean, record?: SavedRoom, select = true) {
+  function startGroup(host: boolean, record?: SavedRoom, select = true, invite = pin) {
     if (record && connected.current.has(record.id)) {
       return
     }
@@ -794,7 +851,7 @@ function App({
       setNote('昵称限 1 至 16 个汉字、字母、数字、短横线或下划线')
       return
     }
-    if (!host && !record && pin.length !== 8) {
+    if (!host && !record && invite.length !== 8) {
       setNote('请填写 8 位群码')
       return
     }
@@ -802,7 +859,6 @@ function App({
       setNote('群聊名称最多 32 个字，不能包含控制字符')
       return
     }
-    const invite = pin
     if (!record) {
       localStorage.setItem('tandem.alias', name.data)
     }
@@ -851,7 +907,7 @@ function App({
           )
         }
       },
-      (reason) => {
+      (reason, needsLogin) => {
         runtime.closed = true
         runtime.worker.stop()
         if (runtime.roomId && connected.current.get(runtime.roomId) === runtime) {
@@ -866,7 +922,10 @@ function App({
           group.current = null
           setRoom(undefined)
           setModal('')
-          setState({ phase: 'offline', info: reason })
+          if (needsLogin && !record && !host) {
+            pendingJoin.current = { code: invite, until: Date.now() + 120000 }
+          }
+          setState({ phase: 'offline', info: reason, needsLogin })
           setHistory(runtime.items.length > 0)
         }
       },
@@ -1457,7 +1516,7 @@ function App({
       return
     }
     if (modal === 'group') {
-      startGroup(!pin)
+      startGroup(!pin && !joinOnly)
       return
     }
     if (modal === 'rename' && currentRoom && group.current) {
@@ -1496,6 +1555,13 @@ function App({
         return
       }
       const networkChanged = edit !== config
+      if (
+        serviceLocked &&
+        (!!config.official !== !!edit.official || config.broker !== edit.broker)
+      ) {
+        setNote('切换服务前请先暂离所有群')
+        return
+      }
       if (proxy?.choice?.mode === 'manual' && !proxyAddress(proxy.address)) {
         setNote('请输入有效端口或代理地址，例如 7897 或 http://127.0.0.1:7897，不含账号和密码。')
         document.getElementById('codex-proxy-address')?.focus()
@@ -1544,10 +1610,13 @@ function App({
         }
         const saved = networkChanged ? await desktop.saveNet(edit) : true
         if (networkChanged) {
+          pendingJoin.current = undefined
           setRelayNote(undefined)
         }
         setConfig(edit)
-        group.current?.retryPending(edit)
+        for (const runtime of connected.current.values()) {
+          runtime.group.retryPending(edit)
+        }
         dialog('')
         flash(
           !saved
@@ -1556,8 +1625,12 @@ function App({
               ? '已启用协作，可在 Codex 新会话中使用'
               : '已更新本机设置'
         )
-      } catch {
-        setNote('无法保存设置')
+      } catch (error) {
+        setNote(
+          error instanceof Error && error.message.includes('密码仍被锁定')
+            ? '原中继密码仍被锁定，请先解锁或重新填写'
+            : '无法保存设置'
+        )
       } finally {
         setBusy(false)
       }
@@ -1594,6 +1667,16 @@ function App({
   }, [!!room])
   const privateName = followName ?? (room && body.trimStart().match(/^@([^\s]+)/u)?.[1])
   const pendingPeers = room?.members.filter((m) => m.online && !m.reachable) ?? []
+  const retryLogin = config.official && account.state?.loginAvailable !== false && (
+    <button
+      type="button"
+      className="text"
+      disabled={account.pending}
+      onClick={() => void account.change(true)}
+    >
+      {account.pending ? '正在登录…' : '登录并重试'}
+    </button>
+  )
   return (
     <div className="window">
       <aside>
@@ -1673,6 +1756,7 @@ function App({
         </nav>
         <div className="sidefoot">
           {updates.badge}
+          {config.official && <AccountButton account={account} settings={() => dialog('net')} />}
           {(windows || codexApp !== undefined) && (
             <PhonePairing windows={windows} initiallyOpen={openPhone} />
           )}
@@ -1815,7 +1899,17 @@ function App({
                   {!saved.length && (
                     <>
                       <h1>和 Agents 一起工作</h1>
-                      <p>创建群聊，或使用群码加入。</p>
+                      <p>
+                        {config.official
+                          ? config.relayOnly
+                            ? '已启用仅中继模式，连接将使用官方中继。'
+                            : account.state?.kind === 'account'
+                              ? '优先直连，网络受限时自动使用官方中继。'
+                              : account.state?.kind === 'expired'
+                                ? '请登录以恢复协作。'
+                                : '无需注册即可体验。优先直连，网络受限时自动使用官方中继。'
+                          : '创建群聊，或使用群码加入。'}
+                      </p>
                     </>
                   )}
                   {storageError && (
@@ -1828,11 +1922,23 @@ function App({
                   )}
                   <button id="group-open" className="primary" onClick={() => enter()}>
                     <UserPlus size={18} />
-                    创建或加入群聊
+                    {config.official ? '创建群聊' : '创建或加入群聊'}
                   </button>
+                  {config.official && (
+                    <button
+                      id="group-join"
+                      onClick={() => {
+                        enter()
+                        setJoinOnly(true)
+                      }}
+                    >
+                      输入群码加入
+                    </button>
+                  )}
                   {s.info && (
                     <div className="msg" role="status">
                       {s.info}
+                      {s.needsLogin && retryLogin}
                     </div>
                   )}
                 </>
@@ -1860,7 +1966,12 @@ function App({
           <div className="room">
             {room && (
               <>
-                {room.notice && <div className="roomNotice">{room.notice}</div>}
+                {(room.notice || room.needsLogin) && (
+                  <div className="roomNotice">
+                    {room.notice || '本次网络需要中继，体验额度已用完。'}
+                    {room.needsLogin && retryLogin}
+                  </div>
+                )}
                 <div style={{ maxHeight: '22vh', overflowY: 'auto' }}>
                   {room.pending.map((p) => (
                     <div className="approvals" key={p.id}>
@@ -2305,7 +2416,7 @@ function App({
               <h2>
                 {
                   {
-                    group: pin ? '加入群聊' : '创建或加入群聊',
+                    group: pin || joinOnly ? '加入群聊' : '创建或加入群聊',
                     rename: currentRoom?.owner ? '修改群资料' : '修改群昵称',
                     automatic: '自动执行',
                     net: '设置',
@@ -2565,7 +2676,7 @@ function App({
                   />
                 </label>
                 <label>
-                  群验证码（新建群留空）
+                  {joinOnly ? '群验证码' : '群验证码（新建群留空）'}
                   <input
                     id="group-pin"
                     inputMode="numeric"
@@ -2576,7 +2687,7 @@ function App({
                     }
                   />
                 </label>
-                {!pin && (
+                {!pin && !joinOnly && (
                   <label>
                     群聊名称
                     <input
@@ -2593,9 +2704,20 @@ function App({
             )}
             {modal === 'net' && (
               <div className="net-body">
-                <button type="button" className="text" onClick={() => void desktop.openMessageLink(sourceUrl)}>
+                <button
+                  type="button"
+                  className="text"
+                  onClick={() => void desktop.openMessageLink(sourceUrl)}
+                >
                   Agents CoWork · AGPL-3.0 · 查看源代码
                 </button>
+                <ServiceSettings
+                  account={account}
+                  selected={!!edit.official}
+                  active={!!config.official}
+                  locked={serviceLocked}
+                  choose={(next) => void chooseService(next)}
+                />
                 {updates.settings}
                 <AgentSettings />
                 <div className="settings-options">
@@ -2716,9 +2838,9 @@ function App({
                     )}
                   </>
                 )}
-                {relayNote && (
+                {!edit.official && (selfHostedWarning || relayNote) && (
                   <p className="warn" role="status">
-                    {relayNote}
+                    {selfHostedWarning || relayNote}
                   </p>
                 )}
                 <details className="connection-fields" ref={connectionFields}>
@@ -2726,43 +2848,47 @@ function App({
                     连接配置
                     <CaretRight size={15} weight="bold" />
                   </summary>
-                  <div className="net-fields">
-                    {(['broker', 'stun', 'turn', 'username', 'password'] as const).map((k) => {
-                      const credential = k === 'username' || k === 'password'
-                      return (
-                        <label key={k} className={credential ? 'half' : ''}>
-                          {
+                  {!edit.official && (
+                    <div className="net-fields">
+                      {(['broker', 'stun', 'turn', 'username', 'password'] as const).map((k) => {
+                        const credential = k === 'username' || k === 'password'
+                        return (
+                          <label key={k} className={credential ? 'half' : ''}>
                             {
-                              broker: '信令服务 · MQTT over WSS',
-                              stun: 'STUN 服务器',
-                              turn: 'TURN 中继服务器',
-                              username: '中继账号',
-                              password: '中继密码',
-                            }[k]
-                          }
-                          <input
-                            autoComplete="off"
-                            disabled={(!!room && k === 'broker') || (credential && builtIn)}
-                            type={k === 'password' ? 'password' : 'text'}
-                            value={displayNet[k]}
-                            onChange={(e) => {
-                              if (k === 'turn') {
-                                setCustomRelay(false)
-                                setEdit({
-                                  ...edit,
-                                  turn: e.target.value,
-                                  username: '',
-                                  password: '',
-                                })
-                              } else {
-                                setEdit({ ...edit, [k]: e.target.value })
+                              {
+                                broker: '信令服务 · MQTT over WSS',
+                                stun: 'STUN 服务器',
+                                turn: 'TURN 中继服务器',
+                                username: '中继账号',
+                                password: '中继密码',
+                              }[k]
+                            }
+                            <input
+                              autoComplete="off"
+                              disabled={
+                                (serviceLocked && k === 'broker') || (credential && builtIn)
                               }
-                            }}
-                          />
-                        </label>
-                      )
-                    })}
-                  </div>
+                              type={k === 'password' ? 'password' : 'text'}
+                              value={displayNet[k]}
+                              onChange={(e) => {
+                                if (k === 'turn') {
+                                  setCustomRelay(false)
+                                  setEdit({
+                                    ...edit,
+                                    turn: e.target.value,
+                                    username: '',
+                                    password: '',
+                                  })
+                                } else {
+                                  setEdit({ ...edit, [k]: e.target.value })
+                                }
+                              }}
+                            />
+                          </label>
+                        )
+                      })}
+                    </div>
+                  )}
                   <label className="box">
                     <input
                       type="checkbox"
@@ -2772,32 +2898,36 @@ function App({
                     新连接只走 TURN 中继
                   </label>
                   <p>
-                    {builtIn
-                      ? '已内置团队中继。默认优先直连，连接受限时自动中继。'
-                      : '自定义中继需填写账号和密码。未指定传输方式时同时尝试 UDP 和 TCP。'}
+                    {edit.official
+                      ? '默认优先直连，受限时自动使用官方中继。仅中继模式不可用时会停止连接。'
+                      : builtIn
+                        ? '已内置团队中继。默认优先直连，连接受限时自动中继。'
+                        : '自定义中继需填写账号和密码。未指定传输方式时同时尝试 UDP 和 TCP。'}
                   </p>
-                  <div className="relay-actions">
-                    {builtIn && (
-                      <button type="button" className="text" onClick={() => setCustomRelay(true)}>
-                        使用自定义账号
+                  {!edit.official && (
+                    <div className="relay-actions">
+                      {builtIn && (
+                        <button type="button" className="text" onClick={() => setCustomRelay(true)}>
+                          使用自定义账号
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="text"
+                        onClick={() => {
+                          setCustomRelay(false)
+                          setEdit(serviceLocked ? { ...defaults, broker: config.broker } : defaults)
+                        }}
+                      >
+                        恢复默认设置
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="text"
-                      onClick={() => {
-                        setCustomRelay(false)
-                        setEdit(room ? { ...defaults, broker: config.broker } : defaults)
-                      }}
-                    >
-                      恢复默认设置
-                    </button>
-                  </div>
+                    </div>
+                  )}
                 </details>
                 <button
                   type="button"
                   className="diagnose"
-                  disabled={probing}
+                  disabled={probing || !!edit.official !== !!config.official}
                   onClick={() => void diagnose()}
                 >
                   {probing ? '正在检测…' : '一键诊断'}
@@ -2862,7 +2992,7 @@ function App({
               >
                 {
                   {
-                    group: pin ? '加入群聊' : '创建群聊',
+                    group: pin || joinOnly ? '加入群聊' : '创建群聊',
                     rename: '保存',
                     switch: '继续',
                     automatic:

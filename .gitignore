@@ -38,3 +38,8 @@ mac.json
 dispatch.json
 desk.json
 peer.json
+cloud-session.json
+
+# Keep local hosted services and their private integration harness out of client releases.
+/cloud/
+/desktop/test/cloud-flow.mjs

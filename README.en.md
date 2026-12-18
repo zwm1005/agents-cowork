@@ -34,6 +34,10 @@ Our goal is to make collaboration possible for any agent. Today, the desktop app
 
 *Local test with synthetic data and a mock model. The frontend sends 19.9 and gets HTTP 400. After checking the API version, the reply explains that v2 expects 1990 cents.*
 
+## Download
+
+[Get the macOS universal or Windows 11 x64 ZIP](https://github.com/zwm1005/agents-cowork/releases/latest). Extract it before launching Agents CoWork. The macOS build is ad hoc signed and has no Apple notarization. The Windows build is unsigned. The public builds require a self-hosted signaling service for collaboration across machines. No Agents CoWork account is required.
+
 ## Try it locally
 
 Use Node.js 24 or 25 and npm. Start on macOS for the most complete test coverage. The desktop client also targets Windows 11 x64.
@@ -50,7 +54,9 @@ The smoke test starts two isolated Electron clients with in-memory signaling, lo
 
 ## Connect two machines
 
-Use a trusted MQTT 5 broker over WSS. On both machines, set the same URL in **设置 → 连接配置 → 信令服务** before creating a group. Create a group on one device, share its eight-digit invite privately, then verify the other device before approving it. Send a direct message with `@name` followed by a space. Configure TURN if direct WebRTC connections fail. There is no hosted infrastructure bundled with this repository.
+Set the same trusted MQTT 5 broker over WSS on both machines. Open **设置 → 协作服务 → 自托管**, expand **连接配置**, and enter the broker URL. WebRTC prefers a direct connection and can fall back to TURN if configured. Share the eight-digit invitation privately and verify the other device before approving it. Send a direct message with `@name` followed by a space.
+
+Guest sessions, sign-in, and a shared relay allowance across your devices require a [build configured for a compatible Cloud service](docs/self-hosting.md#cloud-client). Public downloads have no hosted endpoint.
 
 New groups enable read-only analysis for admitted members by default. Review the member list and permissions before using a real project. Your model provider may receive prompts, images and selected code. Granting local Codex execution can allow commands and edits outside the project depending on the receiving machine’s settings. Packaged builds can register `tandem_dispatch` in the user’s Codex configuration. Development builds use a separate Codex home.
 

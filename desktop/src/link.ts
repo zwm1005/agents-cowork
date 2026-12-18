@@ -1,4 +1,5 @@
-import mqtt, { type MqttClient } from 'mqtt'
+import { SignalChannel } from './signal-channel'
+import type { CloudBridge } from './cloud-types'
 import { z } from 'zod'
 import { partsAttribute, ResultReader, sendTask, sendResult } from './result-wire'
 import {
@@ -33,16 +34,51 @@ function iceConfig(net: Network) {
   }
   return iceServers
 }
+type Relay = NonNullable<Awaited<ReturnType<CloudBridge['turn']>>>
+type RelayState = { relay: Relay } | { error: string; needsLogin?: boolean }
+
+// 只在官方链路申请短期凭据。绝不把它们合并进可编辑、可持久化的网络配置。
+async function officialRelay(): Promise<RelayState> {
+  try {
+    const relay = await window.desk.cloud.turn()
+    if (relay && relay.expiresAt * 1000 > Date.now()) {
+      return { relay }
+    }
+    const status = await window.desk.cloud.status(true)
+    if (status.limitBytes !== undefined && (status.usedBytes ?? 0) >= status.limitBytes) {
+      return status.kind === 'guest' && status.loginAvailable
+        ? { error: '体验中继额度已用完，登录后可继续', needsLogin: true }
+        : { error: '中继额度已用完，请查看连接设置' }
+    }
+    return { error: '官方中继暂不可用，请稍后重试' }
+  } catch {
+    return { error: '未取得官方中继凭据，请检查网络和登录状态' }
+  }
+}
+
+function iceRelay({ urls, username, credential }: Relay): RTCIceServer {
+  return { urls, username, credential }
+}
+
 export async function probeRelay(net: Network) {
-  const current = withRelayDefaults(net)
-  if (!current.username || !current.password) {
-    return '未配置中继'
+  let servers: RTCIceServer[]
+  if (net.official) {
+    const result = await officialRelay()
+    if ('error' in result) {
+      return result.error
+    }
+    servers = [iceRelay(result.relay)]
+  } else {
+    servers = iceConfig(withRelayDefaults(net)).slice(1)
+    if (!servers.length) {
+      return '未配置中继'
+    }
   }
   let pc: RTCPeerConnection | undefined
   let timer = 0
   try {
     const probe = (pc = new RTCPeerConnection({
-      iceServers: iceConfig(current).slice(1),
+      iceServers: servers,
       iceTransportPolicy: 'relay',
     }))
     probe.createDataChannel('test')
@@ -73,7 +109,7 @@ const digest = async (s: string) =>
 const signal = z.strictObject({
   device: z.string().regex(/^[0-9A-F]{8}$/),
   project: projectID,
-  kind: z.enum(['request', 'offer', 'answer', 'ice', 'reject', 'mismatch']),
+  kind: z.enum(['request', 'offer', 'answer', 'ice', 'reject', 'mismatch', 'restart']),
   data: z.string().max(24000),
 })
 type Sig = z.infer<typeof signal>
@@ -89,7 +125,13 @@ const curve = { name: 'ECDH', namedCurve: 'P-256' }
 // 0.5 的帧解析很严格。通过加入请求和数据通道子协议双向确认接单通知能力。
 const receipts = 'tandem.receipts.v1'
 export class Link {
-  private client?: MqttClient
+  private client?: SignalChannel
+  private stun?: string
+  private relay?: Promise<RelayState>
+  private relayError = ''
+  private needsLogin = false
+  private restartPending = false
+  private restarted = false
   private pc?: RTCPeerConnection
   private dc?: RTCDataChannel
   private closed = false
@@ -143,78 +185,59 @@ export class Link {
   async start(raw: string) {
     const code = this.groupAlias ? taskID.parse(raw) : normalize(raw)
     this.pin = code
-    this.update('connecting', '正在连接自建信令服务…')
+    if (this.net.official) {
+      this.relay = officialRelay()
+    }
+    this.update('connecting', this.net.official ? '正在连接官方信令服务…' : '正在连接自建信令服务…')
     this.deadline(16000, '信令连接超时，请检查网络')
     this.address = 'tandem/v1/' + (await digest('room|' + code)).slice(0, 40)
     this.pair = await crypto.subtle.generateKey(curve, false, ['deriveBits'])
     if (this.closed) {
       return
     }
-    const client = (this.client = mqtt.connect(this.net.broker, {
-      protocolVersion: 5,
-      keepalive: 15,
-      connectTimeout: 12000,
-      reconnectPeriod: 0,
-      clean: true,
-      clientId: 'td-' + cleanID().slice(0, 18),
-      timerVariant: 'native',
-    }))
-    client.on('error', () => {
-      if (!this.connected) {
-        this.close('无法连接自建信令服务，请检查网络和 WSS 证书')
-      }
-    })
-    client.on('close', () => {
-      if (!this.connected) {
-        this.close('信令已断开，请重新创建邀请')
-      }
-    })
     const topic = this.address + (this.host ? '/host' : '/join')
-    client.on('message', (subject, buf, packet) => {
-      if (
-        this.closed ||
-        this.connected ||
-        packet.retain ||
-        subject !== topic ||
-        buf.length > 40000
-      ) {
-        return
-      }
-      this.bytes += buf.length
-      if (this.bytes > 1024 * 1024) {
-        this.close('信令超出限制，请重新邀请')
-        return
-      }
-      const data = buf.toString()
-      this.serial = this.serial
-        .then(() => this.receive(topic, data))
-        .catch(() => {
-          if (!this.connected && !this.closed) {
-            this.close('协商失败，请检查两端版本后重试')
+    this.client = new SignalChannel(
+      this.net,
+      { kind: 'link', topic },
+      {
+        unavailable: (reason, needsLogin) => {
+          if (!this.connected) {
+            this.close(reason, needsLogin)
           }
-        })
-    })
-    client.once('connect', () => {
-      client.subscribe(topic, { qos: 1 }, (error, grants) => {
-        if (this.closed) {
-          return
-        }
-        if (error || !grants?.length || grants[0].qos > 1) {
-          this.close('无法订阅独立协作主题')
-          return
-        }
-        this.until = Date.now() + 600000
-        if (this.host) {
-          this.update('waiting', '等待对方加入', { code, until: this.until })
-          this.deadline(600000, '验证码已过期，请重新生成')
-        } else {
-          this.nonce = cleanID()
-          this.update('linking', '正在寻找邀请人…')
-          this.deadline(15000, '没有收到回应，请核对验证码是否有效')
-          void this.emit().catch(() => this.close('发送加入请求失败'))
-        }
-      })
-    })
+        },
+        message: (data) => {
+          if (this.closed || this.connected) {
+            return
+          }
+          this.bytes += data.length
+          if (this.bytes > 1024 * 1024) {
+            this.close('信令超出限制，请重新邀请')
+            return
+          }
+          this.serial = this.serial
+            .then(() => this.receive(topic, data))
+            .catch(() => {
+              if (!this.connected && !this.closed) {
+                this.close('协商失败，请检查两端版本后重试')
+              }
+            })
+        },
+        ready: (stun) => {
+          this.stun = stun
+          this.until = Date.now() + 600000
+          if (this.host) {
+            this.update('waiting', '等待对方加入', { code, until: this.until })
+            this.deadline(600000, '验证码已过期，请重新生成')
+          } else {
+            this.nonce = cleanID()
+            this.update('linking', '正在寻找邀请人…')
+            this.deadline(15000, '没有收到回应，请核对验证码是否有效')
+            void this.emit().catch(() => this.close('发送加入请求失败'))
+          }
+        },
+      }
+    )
+    void this.client.start()
   }
   private async emit(kind?: Sig['kind'], data = '') {
     if (this.closed || this.connected) {
@@ -241,11 +264,7 @@ export class Link {
       return
     }
     try {
-      await this.client!.publishAsync(topic, JSON.stringify(pkt), {
-        qos: 1,
-        retain: false,
-        properties: { messageExpiryInterval: 45 },
-      })
+      await this.client!.publish(JSON.stringify(pkt))
     } catch (error) {
       // Closing MQTT after the first verified DataChannel message can cancel outstanding ICE acknowledgements.
       if (!this.connected && !this.closed) {
@@ -364,15 +383,35 @@ export class Link {
       }
       return
     }
-    if (!this.host && parsed.kind === 'offer' && !this.pc) {
-      const pc = this.setup()
+    if (parsed.kind === 'restart' && this.host && this.pc && this.net.official) {
+      this.restartPending = true
+      await this.restartIce()
+      return
+    }
+    if (!this.host && parsed.kind === 'offer') {
+      if (this.pc) {
+        if (!this.net.official || this.restarted || this.pc.signalingState !== 'stable') {
+          return
+        }
+        this.restarted = true
+        this.sentDescription = false
+      }
+      const pc = this.pc ?? (await this.setup())
+      if (!pc || this.closed) {
+        return
+      }
       await pc.setRemoteDescription({ type: 'offer', sdp: this.remoteSdp(parsed.data) })
       await this.drain()
       await pc.setLocalDescription(await pc.createAnswer())
       await this.announce('answer')
-    } else if (this.host && parsed.kind === 'answer' && this.pc && !this.pc.remoteDescription) {
+    } else if (
+      this.host &&
+      parsed.kind === 'answer' &&
+      this.pc?.signalingState === 'have-local-offer'
+    ) {
       await this.pc.setRemoteDescription({ type: 'answer', sdp: this.remoteSdp(parsed.data) })
       await this.drain()
+      await this.restartIce()
     }
   }
   async approve(accept: boolean) {
@@ -384,7 +423,10 @@ export class Link {
       this.close('已拒绝连接')
       return
     }
-    const pc = this.setup()
+    const pc = await this.setup()
+    if (!pc || this.closed) {
+      return
+    }
     this.attach(
       pc.createDataChannel('tandem.v1', {
         ordered: true,
@@ -432,11 +474,99 @@ export class Link {
       await this.pc!.addIceCandidate(c)
     }
   }
-  private setup() {
+  private async restartIce() {
+    const pc = this.pc
+    if (
+      !this.restartPending ||
+      !pc ||
+      !this.host ||
+      this.restarted ||
+      this.closed ||
+      this.connected ||
+      pc.connectionState === 'connected' ||
+      pc.signalingState !== 'stable' ||
+      !pc.remoteDescription
+    ) {
+      return
+    }
+    this.restarted = true
+    this.sentDescription = false
+    await pc.setLocalDescription(await pc.createOffer({ iceRestart: true }))
+    await this.announce('offer')
+  }
+  private async prepareIce(): Promise<RTCIceServer[] | undefined> {
+    if (!this.net.official) {
+      return iceConfig(this.net)
+    }
+    const servers: RTCIceServer[] = this.stun ? [{ urls: this.stun }] : []
+    const pending = this.relay!.then((state) =>
+      'relay' in state && state.relay.expiresAt * 1000 <= Date.now() ? officialRelay() : state
+    )
+    this.relay = undefined
+    let timer = 0
+    const state = await Promise.race([
+      pending,
+      new Promise<undefined>((done) => {
+        timer = window.setTimeout(done, this.net.relayOnly ? 8000 : 1200)
+      }),
+    ])
+    clearTimeout(timer)
+    if (state && 'relay' in state) {
+      return [...servers, iceRelay(state.relay)]
+    }
+    this.relayError = state?.error ?? '正在等待官方中继凭据'
+    this.needsLogin = !!state?.needsLogin
+    if (this.net.relayOnly) {
+      this.close(state?.error ?? '等待官方中继超时，仅中继模式下不会尝试直连', this.needsLogin)
+      return
+    }
+    if (!state) {
+      // 先尝试直连。若凭据稍后到达，只在尚未连接时由发起端额外协商一次。
+      void pending.then((late) => {
+        this.serial = this.serial
+          .then(async () => {
+            if ('error' in late) {
+              this.relayError = late.error
+              this.needsLogin = !!late.needsLogin
+              return
+            }
+            const pc = this.pc
+            if (
+              !pc ||
+              this.closed ||
+              this.connected ||
+              pc.connectionState === 'connected' ||
+              this.restarted
+            ) {
+              return
+            }
+            pc.setConfiguration({
+              ...pc.getConfiguration(),
+              iceServers: [...servers, iceRelay(late.relay)],
+            })
+            this.relayError = ''
+            if (this.host) {
+              this.restartPending = true
+              await this.restartIce()
+            } else {
+              await this.emit('restart')
+            }
+          })
+          .catch(() => {
+            this.relayError = '官方中继协商失败'
+          })
+      })
+    }
+    return servers
+  }
+  private async setup() {
     this.update('linking', '正在建立 WebRTC 数据通道…', { webrtc: true })
     clearTimeout(this.timer)
     this.timer = window.setTimeout(() => this.networkFailure(), 35000)
-    const iceServers = iceConfig(this.net)
+    const iceServers = await this.prepareIce()
+    if (!iceServers || this.closed) {
+      return
+    }
     const pc = (this.pc = new RTCPeerConnection({
       iceServers,
       iceTransportPolicy: this.net.relayOnly ? 'relay' : 'all',
@@ -486,7 +616,9 @@ export class Link {
       this.close('WebRTC 通道中断')
     } else if (!this.pc?.remoteDescription) {
       this.close('尚未收到对方的 WebRTC 应答')
-    } else if (!this.net.username) {
+    } else if (this.net.official && this.relayError) {
+      this.close('直连未成功，' + this.relayError, this.needsLogin)
+    } else if (!this.net.official && !this.net.username) {
       this.close('直连未成功，本机未配置 TURN 中继账号')
     } else if (!this.gotRelay) {
       this.close('本机未取得 TURN 中继地址，请检查中继账号和网络')
@@ -581,7 +713,7 @@ export class Link {
           this.connected = true
           clearTimeout(this.introTimer)
           clearTimeout(this.timer)
-          this.client?.end(true)
+          this.client?.stop()
           this.secret = undefined
           this.update('ready', '会话已连接', { device: m.device, route: 'WebRTC' })
           void this.route().then((route) =>
@@ -638,7 +770,7 @@ export class Link {
     }
     this.dc.send(JSON.stringify(message))
   }
-  close(reason = '已结束协作') {
+  close(reason = '已结束协作', needsLogin = false) {
     if (this.closed) {
       return
     }
@@ -653,9 +785,9 @@ export class Link {
     }
     this.dc?.close()
     this.pc?.close()
-    this.client?.end(true)
+    this.client?.stop()
     this.secret = undefined
     this.pin = ''
-    this.state({ phase: 'offline', info: reason })
+    this.state({ phase: 'offline', info: reason, needsLogin })
   }
 }
