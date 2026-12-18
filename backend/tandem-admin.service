@@ -1,0 +1,32 @@
+[Unit]
+Description=Agents CoWork group archive
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=tandem-admin
+StateDirectoryMode=0700
+WorkingDirectory=/opt/tandem-admin
+EnvironmentFile=/etc/tandem-admin.env
+ExecStart=/usr/bin/python3 -IB /opt/tandem-admin/server.py
+Restart=on-failure
+RestartSec=5
+MemoryMax=96M
+CPUQuota=35%
+TasksMax=24
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

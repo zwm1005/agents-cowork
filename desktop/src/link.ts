@@ -1,0 +1,661 @@
+import mqtt, { type MqttClient } from 'mqtt'
+import { z } from 'zod'
+import { partsAttribute, ResultReader, sendTask, sendResult } from './result-wire'
+import {
+  type Network,
+  usesTeamRelay,
+  type Session,
+  type Frame,
+  frame,
+  projectID,
+  nickname,
+  taskID,
+  normalize,
+  cleanID,
+} from './protocol'
+declare const __TEAM_RELAY__: Pick<Network, 'username' | 'password'> | null
+// 仅在实际使用和展示时应用团队默认值。持久化配置不保存内置凭据。
+export function withRelayDefaults(net: Network): Network {
+  return usesTeamRelay(net) && __TEAM_RELAY__ ? { ...net, ...__TEAM_RELAY__ } : net
+}
+function iceConfig(net: Network) {
+  const iceServers: RTCIceServer[] = [{ urls: net.stun }]
+  if (net.username && net.password) {
+    const turn = net.turn
+    iceServers.push({
+      urls:
+        turn.startsWith('turn:') && !turn.includes('?')
+          ? [turn + '?transport=udp', turn + '?transport=tcp']
+          : turn,
+      username: net.username,
+      credential: net.password,
+    })
+  }
+  return iceServers
+}
+export async function probeRelay(net: Network) {
+  const current = withRelayDefaults(net)
+  if (!current.username || !current.password) {
+    return '未配置中继'
+  }
+  let pc: RTCPeerConnection | undefined
+  let timer = 0
+  try {
+    const probe = (pc = new RTCPeerConnection({
+      iceServers: iceConfig(current).slice(1),
+      iceTransportPolicy: 'relay',
+    }))
+    probe.createDataChannel('test')
+    const found = new Promise<boolean>((done) => {
+      timer = window.setTimeout(() => done(false), 8000)
+      probe.onicecandidate = ({ candidate }) => {
+        if (!candidate || candidate.type === 'relay') {
+          done(!!candidate)
+        }
+      }
+    })
+    await probe.setLocalDescription(await probe.createOffer())
+    return (await found) ? '已取得中继地址' : '未取得中继地址，请检查网络和中继配置'
+  } catch {
+    return '中继探测失败'
+  } finally {
+    clearTimeout(timer)
+    pc?.close()
+  }
+}
+const activityAttribute = 'a=x-cowork-activity:1'
+const followAttribute = 'a=x-cowork-followup:1'
+const profileAttribute = 'a=x-tandem-profile:1'
+const str = (s: string) => new TextEncoder().encode(s)
+const hex = (u: Uint8Array) => Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('')
+const digest = async (s: string) =>
+  hex(new Uint8Array(await crypto.subtle.digest('SHA-256', str(s))))
+const signal = z.strictObject({
+  device: z.string().regex(/^[0-9A-F]{8}$/),
+  project: projectID,
+  kind: z.enum(['request', 'offer', 'answer', 'ice', 'reject', 'mismatch']),
+  data: z.string().max(24000),
+})
+type Sig = z.infer<typeof signal>
+const message = z.strictObject({
+  nonce: z.string().regex(/^[0-9a-f]{32}$/),
+  at: z.number().int(),
+  key: z.string().max(128).optional(),
+  sealed: z.string().max(39000).optional(),
+})
+const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u))
+const decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
+const curve = { name: 'ECDH', namedCurve: 'P-256' }
+// 0.5 的帧解析很严格。通过加入请求和数据通道子协议双向确认接单通知能力。
+const receipts = 'tandem.receipts.v1'
+export class Link {
+  private client?: MqttClient
+  private pc?: RTCPeerConnection
+  private dc?: RTCDataChannel
+  private closed = false
+  private pair!: CryptoKeyPair
+  private secret?: CryptoKey
+  private address = ''
+  private pin = ''
+  private nonce = ''
+  private check = ''
+  private remote = ''
+  private sentDescription = false
+  private incoming: RTCIceCandidateInit[] = []
+  private outgoing: string[] = []
+  private replay = new Set<string>()
+  private phase: Session['phase'] = 'connecting'
+  private until = 0
+  private connected = false
+  private supportsReceipts = false
+  private supportsParts = false
+  supportsProfile = false
+  supportsFollow = false
+  private supportsActivity = false
+  private gotRelay = false
+  private timer = 0
+  private grace = 0
+  private introTimer = 0
+  private bytes = 0
+  private serial: Promise<void> = Promise.resolve()
+  constructor(
+    private net: Network,
+    private project: string,
+    private device: string,
+    private host: boolean,
+    private state: (s: Session) => void,
+    private onMessage: (e: Frame) => void,
+    private groupAlias?: string
+  ) {
+    this.net = withRelayDefaults(net)
+  }
+  private update(phase: Session['phase'], info: string, extra: Partial<Session> = {}) {
+    if (this.closed) {
+      return
+    }
+    this.phase = phase
+    this.state({ phase, info, ...extra })
+  }
+  private deadline(ms: number, error: string) {
+    clearTimeout(this.timer)
+    this.timer = window.setTimeout(() => this.close(error), ms)
+  }
+  async start(raw: string) {
+    const code = this.groupAlias ? taskID.parse(raw) : normalize(raw)
+    this.pin = code
+    this.update('connecting', '正在连接自建信令服务…')
+    this.deadline(16000, '信令连接超时，请检查网络')
+    this.address = 'tandem/v1/' + (await digest('room|' + code)).slice(0, 40)
+    this.pair = await crypto.subtle.generateKey(curve, false, ['deriveBits'])
+    if (this.closed) {
+      return
+    }
+    const client = (this.client = mqtt.connect(this.net.broker, {
+      protocolVersion: 5,
+      keepalive: 15,
+      connectTimeout: 12000,
+      reconnectPeriod: 0,
+      clean: true,
+      clientId: 'td-' + cleanID().slice(0, 18),
+      timerVariant: 'native',
+    }))
+    client.on('error', () => {
+      if (!this.connected) {
+        this.close('无法连接自建信令服务，请检查网络和 WSS 证书')
+      }
+    })
+    client.on('close', () => {
+      if (!this.connected) {
+        this.close('信令已断开，请重新创建邀请')
+      }
+    })
+    const topic = this.address + (this.host ? '/host' : '/join')
+    client.on('message', (subject, buf, packet) => {
+      if (
+        this.closed ||
+        this.connected ||
+        packet.retain ||
+        subject !== topic ||
+        buf.length > 40000
+      ) {
+        return
+      }
+      this.bytes += buf.length
+      if (this.bytes > 1024 * 1024) {
+        this.close('信令超出限制，请重新邀请')
+        return
+      }
+      const data = buf.toString()
+      this.serial = this.serial
+        .then(() => this.receive(topic, data))
+        .catch(() => {
+          if (!this.connected && !this.closed) {
+            this.close('协商失败，请检查两端版本后重试')
+          }
+        })
+    })
+    client.once('connect', () => {
+      client.subscribe(topic, { qos: 1 }, (error, grants) => {
+        if (this.closed) {
+          return
+        }
+        if (error || !grants?.length || grants[0].qos > 1) {
+          this.close('无法订阅独立协作主题')
+          return
+        }
+        this.until = Date.now() + 600000
+        if (this.host) {
+          this.update('waiting', '等待对方加入', { code, until: this.until })
+          this.deadline(600000, '验证码已过期，请重新生成')
+        } else {
+          this.nonce = cleanID()
+          this.update('linking', '正在寻找邀请人…')
+          this.deadline(15000, '没有收到回应，请核对验证码是否有效')
+          void this.emit().catch(() => this.close('发送加入请求失败'))
+        }
+      })
+    })
+  }
+  private async emit(kind?: Sig['kind'], data = '') {
+    if (this.closed || this.connected) {
+      return
+    }
+    const topic = this.address + (this.host ? '/join' : '/host')
+    const pkt: z.infer<typeof message> = { nonce: this.nonce, at: Date.now() }
+    if (!kind) {
+      pkt.key = b64(new Uint8Array(await crypto.subtle.exportKey('raw', this.pair.publicKey)))
+    } else {
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const json = JSON.stringify({ device: this.device, project: this.project, kind, data })
+      const cipher = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: str(topic + '|' + pkt.at) },
+        this.secret!,
+        str(json)
+      )
+      const body = new Uint8Array(12 + cipher.byteLength)
+      body.set(iv)
+      body.set(new Uint8Array(cipher), 12)
+      pkt.sealed = b64(body)
+    }
+    if (this.closed || this.connected) {
+      return
+    }
+    try {
+      await this.client!.publishAsync(topic, JSON.stringify(pkt), {
+        qos: 1,
+        retain: false,
+        properties: { messageExpiryInterval: 45 },
+      })
+    } catch (error) {
+      // Closing MQTT after the first verified DataChannel message can cancel outstanding ICE acknowledgements.
+      if (!this.connected && !this.closed) {
+        throw error
+      }
+    }
+  }
+  private async exchange(nonce: string, key: string) {
+    if (this.secret || (this.host ? this.phase !== 'waiting' : nonce !== this.nonce)) {
+      return
+    }
+    let pub: CryptoKey
+    try {
+      pub = await crypto.subtle.importKey('raw', decode(key), curve, false, [])
+    } catch {
+      return
+    }
+    this.nonce = nonce
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'ECDH', public: pub },
+      this.pair.privateKey,
+      256
+    )
+    const material = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveBits'])
+    const raw = await crypto.subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: str(nonce), info: str(this.address + '|' + this.pin) },
+      material,
+      288
+    )
+    this.secret = await crypto.subtle.importKey('raw', raw.slice(0, 32), 'AES-GCM', false, [
+      'encrypt',
+      'decrypt',
+    ])
+    this.pin = ''
+    this.check = (new DataView(raw).getUint32(32) % 1000000).toString().padStart(6, '0')
+    if (this.host) {
+      this.deadline(15000, '对方没有完成验证，请重新邀请')
+      await this.emit()
+    } else {
+      this.update('linking', '等待邀请人确认', { verify: this.check })
+      this.deadline(90000, '等待确认超时，请重新连接')
+      await this.emit('request', this.groupAlias ? receipts + '|' + this.groupAlias : receipts)
+    }
+  }
+  private async receive(topic: string, raw: string) {
+    if (this.closed || this.connected) {
+      return
+    }
+    let pkt
+    try {
+      pkt = message.parse(JSON.parse(raw))
+    } catch {
+      return
+    }
+    if (Math.abs(Date.now() - pkt.at) > 90000 || Date.now() > this.until) {
+      return
+    }
+    if (pkt.key) {
+      await this.exchange(pkt.nonce, pkt.key)
+      return
+    }
+    if (!pkt.sealed || !this.secret || this.nonce !== pkt.nonce) {
+      return
+    }
+    let parsed: Sig
+    try {
+      const value = decode(pkt.sealed)
+      const iv = value.slice(0, 12)
+      if (this.replay.has(hex(iv))) {
+        return
+      }
+      const bytes = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv, additionalData: str(topic + '|' + pkt.at) },
+        this.secret,
+        value.slice(12)
+      )
+      parsed = signal.parse(JSON.parse(new TextDecoder().decode(bytes)))
+      this.replay.add(hex(iv))
+    } catch {
+      return
+    }
+    if (this.closed || this.connected) {
+      return
+    }
+    if (parsed.kind === 'mismatch' || parsed.project !== this.project) {
+      if (this.host) {
+        await this.emit('mismatch')
+      }
+      this.close('项目标识不同，请两端选择相同项目后再邀请')
+      return
+    }
+    if (parsed.kind === 'reject') {
+      this.close('对方已拒绝本次连接')
+      return
+    }
+    if (this.remote && this.remote !== parsed.device) {
+      return
+    }
+    this.remote = parsed.device
+    if (this.host && this.phase === 'waiting' && parsed.kind === 'request') {
+      const nick =
+        this.groupAlias && parsed.data.startsWith(receipts + '|')
+          ? nickname.parse(parsed.data.slice(receipts.length + 1))
+          : undefined
+      this.supportsReceipts = parsed.data === receipts || !!nick
+      this.update('review', '收到连接申请', { device: this.remote, verify: this.check, nick })
+      this.deadline(Math.min(90000, this.until - Date.now()), '连接申请已过期')
+      return
+    }
+    if (parsed.kind === 'ice' && this.pc) {
+      const ice = JSON.parse(parsed.data)
+      if (this.pc.remoteDescription) {
+        await this.pc.addIceCandidate(ice)
+      } else if (this.incoming.length < 128) {
+        this.incoming.push(ice)
+      }
+      return
+    }
+    if (!this.host && parsed.kind === 'offer' && !this.pc) {
+      const pc = this.setup()
+      await pc.setRemoteDescription({ type: 'offer', sdp: this.remoteSdp(parsed.data) })
+      await this.drain()
+      await pc.setLocalDescription(await pc.createAnswer())
+      await this.announce('answer')
+    } else if (this.host && parsed.kind === 'answer' && this.pc && !this.pc.remoteDescription) {
+      await this.pc.setRemoteDescription({ type: 'answer', sdp: this.remoteSdp(parsed.data) })
+      await this.drain()
+    }
+  }
+  async approve(accept: boolean) {
+    if (this.closed || this.phase !== 'review' || !this.host || Date.now() > this.until) {
+      return
+    }
+    if (!accept) {
+      await this.emit('reject')
+      this.close('已拒绝连接')
+      return
+    }
+    const pc = this.setup()
+    this.attach(
+      pc.createDataChannel('tandem.v1', {
+        ordered: true,
+        protocol: this.supportsReceipts ? receipts : '',
+      })
+    )
+    await pc.setLocalDescription(await pc.createOffer())
+    await this.announce('offer')
+  }
+  private remoteSdp(sdp: string) {
+    const extension = partsAttribute + '\r\n'
+    this.supportsParts = sdp.endsWith(extension)
+    const base = this.supportsParts ? sdp.slice(0, -extension.length) : sdp
+    const profile = profileAttribute + '\r\n'
+    this.supportsProfile = base.endsWith(profile)
+    const stripped = this.supportsProfile ? base.slice(0, -profile.length) : base
+    const follow = followAttribute + '\r\n'
+    this.supportsFollow = stripped.endsWith(follow)
+    const rest = this.supportsFollow ? stripped.slice(0, -follow.length) : stripped
+    const activity = activityAttribute + '\r\n'
+    this.supportsActivity = rest.endsWith(activity)
+    return this.supportsActivity ? rest.slice(0, -activity.length) : rest
+  }
+  private async announce(kind: 'offer' | 'answer') {
+    const sdp = this.pc!.localDescription!.sdp.trimEnd() + '\r\n'
+    await this.emit(
+      kind,
+      sdp +
+        activityAttribute +
+        '\r\n' +
+        followAttribute +
+        '\r\n' +
+        profileAttribute +
+        '\r\n' +
+        partsAttribute +
+        '\r\n'
+    )
+    this.sentDescription = true
+    for (const value of this.outgoing.splice(0)) {
+      await this.emit('ice', value)
+    }
+  }
+  private async drain() {
+    for (const c of this.incoming.splice(0)) {
+      await this.pc!.addIceCandidate(c)
+    }
+  }
+  private setup() {
+    this.update('linking', '正在建立 WebRTC 数据通道…', { webrtc: true })
+    clearTimeout(this.timer)
+    this.timer = window.setTimeout(() => this.networkFailure(), 35000)
+    const iceServers = iceConfig(this.net)
+    const pc = (this.pc = new RTCPeerConnection({
+      iceServers,
+      iceTransportPolicy: this.net.relayOnly ? 'relay' : 'all',
+    }))
+    pc.onicecandidate = ({ candidate }) => {
+      if (!candidate || this.connected || this.closed) {
+        return
+      }
+      if (candidate.type === 'relay') {
+        this.gotRelay = true
+      }
+      const value = JSON.stringify(candidate.toJSON())
+      if (this.sentDescription) {
+        void this.emit('ice', value).catch(() => {
+          if (!this.connected) {
+            this.close('网络候选发送失败')
+          }
+        })
+      } else {
+        this.outgoing.push(value)
+      }
+    }
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') {
+        this.networkFailure()
+      }
+      if (pc.connectionState === 'disconnected') {
+        clearTimeout(this.grace)
+        this.grace = window.setTimeout(() => this.close('网络中断，请重新邀请'), 10000)
+      }
+      if (pc.connectionState === 'connected') {
+        clearTimeout(this.grace)
+      }
+    }
+    pc.ondatachannel = (e) => {
+      if (!this.host && !this.dc && e.channel.label === 'tandem.v1') {
+        this.supportsReceipts = e.channel.protocol === receipts
+        this.attach(e.channel)
+      } else {
+        e.channel.close()
+      }
+    }
+    return pc
+  }
+  private networkFailure() {
+    if (this.connected) {
+      this.close('WebRTC 通道中断')
+    } else if (!this.pc?.remoteDescription) {
+      this.close('尚未收到对方的 WebRTC 应答')
+    } else if (!this.net.username) {
+      this.close('直连未成功，本机未配置 TURN 中继账号')
+    } else if (!this.gotRelay) {
+      this.close('本机未取得 TURN 中继地址，请检查中继账号和网络')
+    } else {
+      this.close('本机已取得 TURN 中继地址，双方数据通道仍未连通')
+    }
+  }
+  async route(detail = false) {
+    try {
+      const stats = await this.pc!.getStats()
+      const reports = Array.from(stats.values())
+      const transport = reports.find((r) => r.type === 'transport' && r.selectedCandidatePairId)
+      const pair = transport
+        ? stats.get(transport.selectedCandidatePairId)
+        : reports.find((r) => r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded')
+      if (!pair) {
+        return 'WebRTC'
+      }
+      const kinds = [
+        stats.get(pair.localCandidateId)?.candidateType,
+        stats.get(pair.remoteCandidateId)?.candidateType,
+      ]
+      const name = kinds.includes('relay')
+        ? 'TURN 中继'
+        : kinds.every(Boolean)
+          ? 'WebRTC 直连'
+          : 'WebRTC'
+      return detail && Number.isFinite(pair.currentRoundTripTime)
+        ? name + ' · ' + Math.round(pair.currentRoundTripTime * 1000) + ' ms'
+        : name
+    } catch {
+      return 'WebRTC'
+    }
+  }
+  private attach(dc: RTCDataChannel) {
+    const reader = new ResultReader()
+    this.dc = dc
+    dc.onclose = () => this.close('对方已断开连接')
+    dc.onerror = () => this.close('数据通道发生错误')
+    // 发起方先发身份，加入方收到后再应答。只重试握手，不重发业务消息。
+    let sent = 0
+    const introduce = () => {
+      if (this.closed || dc.readyState !== 'open' || sent >= 3) {
+        return
+      }
+      try {
+        dc.send(JSON.stringify({ type: 'intro', device: this.device, project: this.project }))
+        sent++
+        if (this.host && !this.connected && sent < 3) {
+          this.introTimer = window.setTimeout(introduce, 2000 * sent)
+        }
+      } catch {
+        this.close('无法发送设备身份，请重新连接')
+      }
+    }
+    const onOpen = () => {
+      if (this.host && !sent) {
+        introduce()
+      }
+    }
+    dc.onopen = onOpen
+    dc.onmessage = ({ data }) => {
+      if (this.closed) {
+        return
+      }
+      try {
+        if (typeof data !== 'string' || data.length > 16000) {
+          throw Error()
+        }
+        const m = reader.read(JSON.parse(data), this.project, this.connected && this.supportsParts)
+        if (!m) {
+          return
+        }
+        if (m.type === 'bye') {
+          this.close('对方已结束协作')
+          return
+        }
+        if (m.project !== this.project) {
+          throw Error()
+        }
+        if (m.type === 'intro' && m.device === this.remote) {
+          if (!this.host || !sent) {
+            introduce()
+          }
+          if (this.connected || this.closed) {
+            return
+          }
+          if (!sent) {
+            this.close('数据通道尚未就绪，请重新连接')
+            return
+          }
+          this.connected = true
+          clearTimeout(this.introTimer)
+          clearTimeout(this.timer)
+          this.client?.end(true)
+          this.secret = undefined
+          this.update('ready', '会话已连接', { device: m.device, route: 'WebRTC' })
+          void this.route().then((route) =>
+            this.update('ready', '会话已连接', { device: m.device, route })
+          )
+          return
+        }
+        if (!this.connected || m.type === 'intro') {
+          throw Error()
+        }
+        this.onMessage(m)
+      } catch {
+        this.close('收到无效的数据，已断开')
+      }
+    }
+    onOpen()
+  }
+  get healthy() {
+    return (
+      this.connected &&
+      !this.closed &&
+      this.dc?.readyState === 'open' &&
+      this.pc?.connectionState === 'connected'
+    )
+  }
+  send(data: Frame) {
+    if (
+      !this.connected ||
+      this.closed ||
+      !this.dc ||
+      this.dc.readyState !== 'open' ||
+      this.dc.bufferedAmount > 262144
+    ) {
+      throw Error('数据通道暂不可用')
+    }
+    if (data.type === 'activity' && !this.supportsActivity) {
+      return
+    }
+    if (data.type === 'accepted' && !this.supportsReceipts) {
+      return
+    }
+    const message = frame.parse(data)
+    if (message.type === 'task') {
+      if (message.replyTo && !this.supportsFollow) {
+        throw Error('upgrade-follow')
+      }
+      if (!this.supportsActivity) {
+        delete message.publicTask
+      }
+      return sendTask(message, this.supportsParts, (packet) => this.dc!.send(packet))
+    }
+    if (message.type === 'result') {
+      return sendResult(message, this.supportsParts, (packet) => this.dc!.send(packet))
+    }
+    this.dc.send(JSON.stringify(message))
+  }
+  close(reason = '已结束协作') {
+    if (this.closed) {
+      return
+    }
+    this.closed = true
+    clearTimeout(this.introTimer)
+    clearTimeout(this.timer)
+    clearTimeout(this.grace)
+    if (this.dc?.readyState === 'open') {
+      try {
+        this.dc.send('{"type":"bye"}')
+      } catch {}
+    }
+    this.dc?.close()
+    this.pc?.close()
+    this.client?.end(true)
+    this.secret = undefined
+    this.pin = ''
+    this.state({ phase: 'offline', info: reason })
+  }
+}

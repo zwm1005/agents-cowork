@@ -1,0 +1,8 @@
+build/
+release/
+runtime/
+node_modules/
+test-output/
+*.zip
+*.dmg
+.env

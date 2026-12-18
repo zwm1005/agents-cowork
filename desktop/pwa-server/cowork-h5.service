@@ -1,0 +1,28 @@
+[Unit]
+Description=CoWork H5 private gateway
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/cowork-h5/current/gateway.py
+DynamicUser=true
+LoadCredential=gateway.json:/etc/cowork-h5.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=192M
+TasksMax=80
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

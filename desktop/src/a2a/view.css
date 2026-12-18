@@ -1,0 +1,168 @@
+.agent-entry {
+  width: 100%;
+  justify-content: flex-start;
+  padding: 11px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+.agent-entry span,
+.agent-dialog small,
+.agent-dialog p,
+.agent-title span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.agent-entry span,
+.agent-title button,
+.agent-dialog .row strong + button,
+.agent-caller span + button,
+.agent-tabs button:nth-child(3) {
+  margin-left: auto;
+}
+.agent-dialog {
+  width: min(580px, 96vw);
+  max-height: 90vh;
+  border: 0;
+  border-radius: 18px;
+  padding: 22px 26px;
+  color: var(--ink);
+  box-shadow: 0 16px 70px #17171724;
+  overflow-wrap: anywhere;
+}
+.agent-dialog::backdrop {
+  background: #17171740;
+}
+.agent-dialog .agent-active {
+  color: #117045;
+}
+.agent-dialog button {
+  padding: 7px 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.agent-dialog .agent-title button,
+.agent-tabs button {
+  border: 0;
+  background: transparent;
+}
+.agent-dialog .agent-title button {
+  padding: 6px;
+}
+.agent-tabs {
+  margin: 14px 0;
+  background: var(--soft);
+  border-radius: 10px;
+  padding: 4px;
+  gap: 2px;
+}
+.agent-tabs button[aria-pressed='true'] {
+  background: white;
+  box-shadow: 0 1px 4px #0001;
+  font-weight: 600;
+}
+.agent-dialog section {
+  margin-top: 18px;
+}
+.agent-dialog section + section {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+.agent-dialog code,
+.agent-dialog small {
+  display: block;
+  margin: 5px 0;
+  font-size: 12px;
+}
+.agent-dialog p {
+  margin: 8px 0 12px;
+}
+.agent-fields {
+  display: grid;
+  grid-template-columns: 125px 1fr;
+  gap: 12px;
+  margin: 14px 0 6px;
+}
+.agent-dialog label {
+  margin: 0;
+  font-size: 13px;
+}
+.agent-fields input {
+  margin-top: 5px;
+}
+.agent-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+.agent-consent input {
+  margin: 3px 0;
+  width: auto;
+  accent-color: var(--ink);
+}
+.agent-consent + button,
+.agent-dialog details {
+  margin-top: 14px;
+}
+.agent-dialog summary {
+  cursor: pointer;
+  font-size: 13px;
+}
+.agent-dialog pre,
+.agent-note {
+  padding: 10px 12px;
+  font-size: 13px;
+  background: var(--soft);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.agent-dialog pre {
+  font: 13px/1.6 var(--mono);
+  max-height: 225px;
+  overflow: auto;
+  margin: 6px 0 12px;
+}
+.agent-dialog select {
+  font: inherit;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: white;
+  padding: 8px;
+  color: inherit;
+}
+.agent-issue input {
+  min-width: 0;
+  padding: 7px 10px;
+}
+.agent-caller,
+.agent-dialog button.agent-task {
+  margin-top: 10px;
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+}
+.agent-dialog button.agent-task {
+  width: 100%;
+  padding: 10px;
+  display: block;
+  text-align: left;
+  overflow: hidden;
+  font-weight: 400;
+}
+.agent-task span {
+  display: block;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.agent-task span + span {
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 3px;
+}
+.agent-task span small {
+  float: right;
+  margin: 0;
+}

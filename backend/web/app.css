@@ -1,0 +1,255 @@
+:root {
+  font:
+    14px/1.6 -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+  color: #202020;
+  --muted: #696969;
+  --edge: #e6e6e6;
+  --accent: #1c1c1c;
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  background: #f6f6f6;
+}
+header {
+  background: white;
+  border-bottom: 1px solid var(--edge);
+}
+.wrap {
+  width: min(900px, 92%);
+  margin: auto;
+}
+.line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.push {
+  margin-left: auto;
+}
+header .line {
+  height: 68px;
+}
+strong {
+  font-size: 18px;
+  letter-spacing: -0.5px;
+}
+strong span,
+#account,
+p,
+time,
+small,
+code {
+  color: var(--muted);
+}
+main {
+  padding: 34px 0 70px;
+}
+h1,
+h2,
+p {
+  margin: 0;
+}
+h1 {
+  font-size: clamp(21px, 4vw, 28px);
+  overflow-wrap: anywhere;
+}
+h2 {
+  font-size: 19px;
+}
+p {
+  margin: 6px 0 18px;
+  font-size: 13px;
+}
+input,
+select,
+button {
+  font: inherit;
+  color: inherit;
+  border: 1px solid #dedede;
+  border-radius: 8px;
+  background: white;
+  padding: 7px 13px;
+}
+button {
+  cursor: pointer;
+  white-space: nowrap;
+  font-weight: 500;
+}
+button:hover,
+button:focus-visible {
+  background: #f4f4f4;
+  color: var(--accent);
+}
+input {
+  min-width: 0;
+  flex: 1;
+}
+.primary {
+  background: var(--accent);
+  color: white;
+  border-color: var(--accent);
+}
+.primary:hover {
+  background: #353535;
+  color: white;
+}
+nav {
+  border-bottom: 1px solid var(--edge);
+  margin-bottom: 20px;
+}
+nav button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  border-radius: 0;
+  padding: 10px 6px;
+  margin-right: 14px;
+  color: var(--muted);
+}
+nav button[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: currentColor;
+  font-weight: 600;
+}
+#login,
+#rows,
+#people,
+dialog {
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  background: white;
+  overflow: hidden;
+}
+#login,
+dialog {
+  max-width: min(440px, 92%);
+  margin: 10vh auto;
+  padding: 28px;
+}
+dialog {
+  margin: auto;
+  color: inherit;
+}
+dialog::backdrop {
+  background: #00000044;
+}
+#link {
+  width: 100%;
+  margin-bottom: 20px;
+}
+article {
+  padding: 17px 20px;
+}
+article + article {
+  border-top: 1px solid var(--edge);
+}
+article .line {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+article b {
+  overflow-wrap: anywhere;
+}
+article button {
+  font-size: 13px;
+  padding: 4px 10px;
+}
+article .body {
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+article time,
+small,
+code {
+  font-size: 12px;
+}
+article .tools {
+  margin-top: 12px;
+}
+.tools input {
+  max-width: 320px;
+  min-width: 110px;
+}
+.online {
+  color: var(--accent);
+}
+.offline,
+.empty {
+  color: var(--muted);
+}
+.empty {
+  text-align: center;
+  padding: 52px 16px;
+}
+#more {
+  display: block;
+  margin: 16px auto;
+}
+#notice {
+  position: fixed;
+  bottom: 26px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 10px 16px;
+  border-radius: 9px;
+  color: white;
+  background: #1c1c1c;
+  width: max-content;
+  max-width: 92%;
+}
+@media (max-width: 580px) {
+  main {
+    padding-top: 20px;
+  }
+  header .line {
+    gap: 6px;
+    height: 58px;
+  }
+  strong {
+    font-size: 16px;
+  }
+  #account {
+    max-width: 32%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #search {
+    gap: 6px;
+  }
+  button,
+  select,
+  input {
+    padding: 7px 8px;
+  }
+  article {
+    padding: 13px;
+  }
+  .tools input {
+    flex-basis: 60%;
+  }
+  .tools button.push {
+    margin-left: 0;
+  }
+  article time {
+    order: 3;
+    width: 100%;
+  }
+}
+header a {
+  color: var(--muted);
+  text-underline-offset: 3px;
+  white-space: nowrap;
+}

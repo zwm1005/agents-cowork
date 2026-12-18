@@ -1,0 +1,55 @@
+.app-update {
+  padding-top: 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 8px;
+}
+.app-update .settings-options {
+  margin: 4px 0 0;
+}
+.update-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 4px;
+}
+.update-summary > div {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.update-summary span,
+.app-update small,
+.update-badge small {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 12px;
+}
+.app-update button {
+  flex: none;
+  height: 32px;
+  font-size: 13px;
+}
+.app-update progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--ink);
+}
+.update-badge small {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #dc3737;
+  vertical-align: middle;
+}
+.sidefoot .update-dot {
+  margin-left: -5px;
+}

@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'"
+    />
+    <title>我的 iPhone · Agents CoWork</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: #1c1d20;
+        font:
+          14px/1.55 -apple-system,
+          sans-serif;
+      }
+      main {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        gap: 14px;
+        padding: 24px 28px;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 23px;
+      }
+      h2 {
+        font-size: 16px;
+      }
+      header,
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      header img {
+        width: 30px;
+      }
+      header span {
+        font-weight: 600;
+        font-size: 12px;
+        background: #f2f3f4;
+        padding: 4px 9px;
+        border-radius: 7px;
+      }
+      small,
+      #account,
+      #status {
+        font-size: 13px;
+        color: #62666b;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        accent-color: #171819;
+      }
+      button,
+      select,
+      #query {
+        padding: 9px 13px;
+        border: 1px solid #dadcdf;
+        border-radius: 10px;
+        background: white;
+      }
+      button {
+        cursor: pointer;
+        font-weight: 500;
+      }
+      button.primary {
+        background: #171819;
+        color: white;
+        border-color: #171819;
+        flex: 1;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      button.danger,
+      #error {
+        color: #b22a22;
+      }
+      #list {
+        overflow: auto;
+        flex: 1;
+        min-height: 100px;
+      }
+      #list label {
+        display: flex;
+        align-items: center;
+        padding: 11px 4px;
+        gap: 12px;
+        border-bottom: 1px solid #eff0f1;
+      }
+      #list span {
+        overflow: hidden;
+        flex: 1;
+      }
+      b,
+      small {
+        display: block;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      input[type='checkbox'] {
+        width: 17px;
+        height: 17px;
+        vertical-align: middle;
+      }
+      #query {
+        width: 100%;
+        background: #f7f8f9;
+        border: 0;
+      }
+      #pair {
+        text-align: center;
+      }
+      #qr {
+        display: block;
+        width: 270px;
+        height: 270px;
+        margin: 0 auto;
+        image-rendering: pixelated;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      #error:empty {
+        display: none;
+      }
+      #count {
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="row">
+          <img src="mark.svg" alt="" />
+          <h1>我的 iPhone</h1>
+        </div>
+        <span>仅限读取</span>
+      </header>
+      <p id="account"></p>
+      <p id="status">正在读取本机 Codex 工作区…</p>
+      <p id="error" role="alert"></p>
+      <div class="row" id="network" hidden>
+        <label for="host">连接地址</label
+        ><select id="host"></select>
+      </div>
+      <div id="pair" hidden>
+        <img id="qr" alt="一次性配对二维码" />
+        <p id="timer"></p>
+        <button id="copy">复制配对链接</button>
+      </div>
+      <div class="row" id="search" hidden>
+        <input id="query" placeholder="搜索工作区或目录" /><small id="count"></small>
+      </div>
+      <div id="list"></div>
+      <small id="warning"></small>
+      <label id="rememberRow" hidden
+        ><input type="checkbox" id="remember" checked /> 记住配对，重启后可手动恢复只读连接</label
+      >
+      <div class="row">
+        <button id="refresh">刷新</button>
+        <button id="stop" hidden>停止连接</button>
+        <button class="danger" id="forget" hidden>解除配对</button>
+        <button class="primary" id="resume" hidden>恢复只读连接</button>
+        <button class="primary" id="create" hidden>生成配对二维码</button>
+      </div>
+    </main>
+    <script src="mobile.js"></script>
+  </body>
+</html>

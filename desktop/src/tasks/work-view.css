@@ -1,0 +1,125 @@
+.work-bar,
+.work-head,
+.work-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.work-bar {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 4px 20px;
+  border-bottom: 1px solid var(--border);
+  background: white;
+  justify-content: space-between;
+}
+.work-bar button,
+.work-head button,
+.work-convert {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  height: auto;
+}
+.work-bar button {
+  color: var(--ink);
+  font-weight: 600;
+}
+.work-bar b {
+  font-size: 11px;
+  border-radius: 5px;
+  padding: 1px 5px;
+  background: var(--tint);
+  color: var(--accent);
+}
+button.work-card {
+  margin-top: 9px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  background: white;
+  color: var(--ink);
+  flex-wrap: wrap;
+  font-size: 12px;
+  height: auto;
+  white-space: normal;
+}
+.work-card span:last-child {
+  margin-left: auto;
+  font-weight: 600;
+}
+button.work-convert {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+}
+.work-dialog {
+  color: var(--ink);
+  background: white;
+  max-width: min(760px, 94vw);
+  width: 94vw;
+  max-height: 90vh;
+  min-height: 46vh;
+  overflow: auto;
+  margin: auto;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 0 20px 20px;
+  box-shadow: 0 20px 68px #0000001a;
+}
+.work-dialog::backdrop {
+  background: #00000044;
+}
+.work-head {
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  background: white;
+  padding: 12px 0;
+  z-index: 2;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.work-connection {
+  margin: 32px auto;
+  text-align: center;
+  color: var(--muted);
+}
+
+.audience.public-task {
+  color: var(--accent);
+  font-weight: 600;
+}
+.audience .visibility-choice {
+  font-size: 12px;
+  padding: 3px 8px;
+  color: var(--ink);
+  height: auto;
+}
+
+.agent-activity {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 9px;
+  margin-top: 5px;
+  background: #edf6f2;
+  color: #205d4c;
+  border-radius: 7px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.agent-activity.stale {
+  background: var(--soft);
+  color: var(--muted);
+}
+.work-card .agent-activity {
+  flex-basis: 100%;
+  margin: 0;
+}

@@ -1,0 +1,342 @@
+.header-actions,
+.chat-search,
+.panel-top,
+.panel-top h2,
+.group-summary,
+.auto-room {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.header-actions {
+  margin-left: auto;
+  gap: 4px;
+  flex: none;
+  -webkit-app-region: no-drag;
+}
+.header-icon {
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 8px;
+  min-width: 32px;
+  height: 33px;
+  gap: 5px;
+  font-size: 13px;
+  color: #434343;
+}
+.header-icon[aria-expanded='true'],
+.header-icon[aria-expanded='true']:hover:enabled {
+  background: var(--tint);
+  color: var(--ink);
+}
+.chat-main header {
+  gap: 8px;
+  padding: 0 18px 0 24px;
+}
+.chat-main .room-name {
+  font-weight: 600;
+}
+.chat-main .group-count {
+  font-size: 15px;
+  color: #484848;
+  margin-left: -4px;
+}
+.chat-main .tag {
+  background: transparent;
+  color: var(--muted);
+  padding: 0 7px;
+}
+.task-count {
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.chat-search {
+  padding: 7px 19px 7px 24px;
+  color: var(--muted);
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.history-filter {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  background: var(--soft);
+  border: 0;
+  font-size: 13px;
+}
+.chat-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  font-size: 15px;
+  font-weight: 580;
+  background: var(--tint);
+  color: #484848;
+}
+.group-avatar {
+  width: 38px;
+  height: 38px;
+  background: var(--border);
+}
+.chat-avatar.self,
+.current .group-avatar,
+.group-summary .group-avatar {
+  color: white;
+  background: var(--accent);
+}
+article > .chat-avatar {
+  position: absolute;
+  top: 2px;
+  left: 0;
+}
+article.mine > .chat-avatar {
+  left: auto;
+  right: 0;
+}
+.mine .meta .message-copy {
+  order: -1;
+}
+.meta .message-copy {
+  opacity: 0;
+}
+article:hover .message-copy,
+article:focus-within .message-copy {
+  opacity: 1;
+}
+.empty > svg {
+  color: #999;
+}
+.empty h2 {
+  font-weight: 550;
+  font-size: 16px;
+  color: #575757;
+}
+.empty p {
+  font-size: 13px;
+  margin-top: 5px;
+}
+.group-panel {
+  width: clamp(268px, 24vw, 310px);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: white;
+  border-left: 1px solid var(--border);
+  z-index: 3;
+}
+.drawer-shade {
+  display: none;
+}
+.panel-top {
+  height: 62px;
+  flex: none;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+  padding: 0 12px 0 20px;
+}
+.panel-top h2 {
+  font-size: 16px;
+  font-weight: 600;
+  gap: 8px;
+}
+.panel-top small,
+.group-panel small,
+.auto-room small {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 400;
+}
+.panel-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 10px 18px;
+  scrollbar-width: thin;
+}
+.memberlist button,
+.group-setting,
+.group-summary,
+.group-panel .auto-room,
+.panel-invite button,
+.group-panel .end {
+  background: none;
+  border: 0;
+  text-align: left;
+  justify-content: flex-start;
+  gap: 11px;
+  padding: 11px 10px;
+  width: 100%;
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink);
+  font-weight: 500;
+  border-radius: 7px;
+}
+.member-portrait {
+  position: relative;
+  display: flex;
+}
+.member-portrait .presence-dot {
+  position: absolute;
+  bottom: -1px;
+  right: -1px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid white;
+  box-shadow: none;
+}
+.member-name,
+.group-setting span,
+.group-summary div,
+.auto-room span {
+  flex: 1;
+  min-width: 0;
+}
+.group-summary strong,
+.member-name b,
+.group-panel small,
+.auto-room small {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.member-name b,
+.group-summary strong {
+  font-weight: 550;
+}
+.member-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.member-owner {
+  flex: none;
+  font-size: 11px;
+  color: #505050;
+  border-radius: 4px;
+  background: var(--tint);
+  padding: 1px 5px;
+}
+.memberlist button > svg,
+.group-setting svg:last-child {
+  color: #888;
+}
+.panel-invite,
+.setting-divider {
+  margin: 9px 8px;
+  border-top: 1px solid var(--border);
+}
+.panel-invite {
+  padding-top: 10px;
+}
+.panel-invite button {
+  color: var(--ink);
+  background: var(--soft);
+  justify-content: center;
+}
+.panel-invite button:hover:enabled {
+  background: var(--tint);
+}
+#group-code code {
+  display: block;
+  font-size: 15px;
+  letter-spacing: 0.08em;
+  user-select: text;
+}
+.member-tip {
+  font-size: 12px;
+  padding: 0 10px;
+  color: var(--muted);
+}
+.group-summary {
+  padding-bottom: 16px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+.group-summary strong {
+  font-size: 15px;
+}
+.group-panel .end {
+  color: var(--muted);
+  font-size: 14px;
+}
+.active-rule small {
+  color: var(--ink);
+}
+.auto-room {
+  cursor: pointer;
+}
+.auto-room:hover {
+  background: var(--soft);
+}
+.auto-room input {
+  appearance: none;
+  border: none;
+  background: #ccc;
+  margin: 0;
+  padding: 3px;
+  width: 35px;
+  height: 21px;
+  border-radius: 14px;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.15s;
+}
+.auto-room input::after {
+  content: '';
+  display: block;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 2px #0002;
+  transition: transform 0.15s;
+}
+.auto-room input:checked {
+  background: var(--accent);
+}
+.auto-room input:checked::after {
+  transform: translateX(14px);
+}
+.auto-room input:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.all-members {
+  margin: 14px 0 0;
+  padding: 12px 0;
+  border-block: 1px solid var(--border);
+  font-size: 14px;
+  color: var(--ink);
+}
+@media (max-width: 1050px) {
+  .group-panel {
+    position: absolute;
+    right: 0;
+    top: 62px;
+    bottom: 0;
+    box-shadow: -6px 6px 18px #17171710;
+  }
+  .panel-top {
+    height: 50px;
+  }
+  .drawer-shade,
+  .drawer-shade:hover:enabled {
+    display: block;
+    position: absolute;
+    inset: 62px 0 0 240px;
+    z-index: 2;
+    border: none;
+    border-radius: 0;
+    background: #17171719;
+    cursor: default;
+  }
+}

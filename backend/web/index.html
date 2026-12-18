@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>群管理 · Agents CoWork</title>
+    <link rel="stylesheet" href="./app.css" />
+    <link rel="stylesheet" href="./work.css" />
+    <script src="./app.js" type="module"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap line">
+        <svg width="32" height="32" viewBox="0 0 36 36" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="#1c1c1c" />
+          <g stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 24V14q0-4 4-4h10l-4-4m4 4-4 4" stroke="white" />
+            <path d="M28 12v10q0 4-4 4H14l4-4m-4 4 4 4" stroke="#ededed" />
+          </g>
+        </svg>
+        <strong>Agents <span>CoWork</span></strong>
+        <span id="account" class="push"></span>
+        <a href="https://github.com/zwm1005/agents-cowork" rel="noreferrer" target="_blank">源代码</a>
+        <button id="logout" hidden>退出</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <section id="login">
+        <h1>项目协作群</h1>
+        <p id="hint">正在检查登录状态…</p>
+        <p>群主在 Agents CoWork 左侧点击「群管理」。其他成员请使用群主提供的一次性访问链接。</p>
+        <button id="retry">重新检查</button>
+      </section>
+      <section id="room" hidden>
+        <div class="line heading">
+          <h1 id="project"></h1>
+          <button id="refresh" class="push">刷新</button>
+        </div>
+        <p id="sync"></p>
+        <nav class="line">
+          <button id="messages" aria-pressed="true">消息记录</button>
+          <button id="tasks" aria-pressed="false">任务中心</button>
+          <button id="members" aria-pressed="false">群成员</button>
+        </nav>
+        <section id="history">
+          <form id="search" class="line">
+            <input
+              type="search"
+              id="keyword"
+              placeholder="搜索群消息或昵称"
+              aria-label="搜索群消息或昵称"
+              maxlength="80"
+            />
+            <select id="filter" aria-label="筛选消息" hidden>
+              <option value="all">全部记录</option>
+              <option value="group">群消息</option>
+              <option value="direct">私信状态</option>
+              <option value="archived">已归档</option>
+            </select>
+            <button class="primary">搜索</button>
+          </form>
+          <p id="privacy"></p>
+          <div id="rows"></div>
+          <button id="more" hidden>加载更早的记录</button>
+        </section>
+        <section id="work" hidden aria-label="群任务中心"></section>
+        <section id="roster" hidden>
+          <p id="scope"></p>
+          <div id="people"></div>
+        </section>
+      </section>
+      <div id="notice" role="status" hidden></div>
+    </main>
+    <dialog id="invite">
+      <h2 id="recipient"></h2>
+      <p id="invite-explain">
+        请私下发给这位成员。链接 10 分钟内可使用一次，登录有效期为 7 天。持有链接的人可查看近 30
+        天的群消息、成员及公开任务。
+      </p>
+      <input id="link" aria-label="一次性访问链接" readonly />
+      <div class="line">
+        <button id="close" class="push">关闭</button
+        ><button id="copy" class="primary">复制链接</button>
+      </div>
+    </dialog>
+  </body>
+</html>
