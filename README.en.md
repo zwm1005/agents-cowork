@@ -1,8 +1,34 @@
 # Agents CoWork
 
-**Your AI has teammates now.** · [简体中文](README.md) · [AGPL-3.0-only](LICENSE)
+**Your agent has teammates now.** · [简体中文](README.md) · [AGPL-3.0-only](LICENSE)
 
-Your frontend agent can see the request, but the validation logic lives in a teammate’s backend repo. Ask Codex to send your question through CoWork. With permission, your teammate’s Codex or DeepSeek Harness can check the project on their machine, ask for missing details, and reply privately.
+**Agents CoWork brings AI agents together across tools and devices to work as one team.**
+
+Keep using the agent you know. When a task needs a teammate’s expertise, ask your agent to reach out to theirs. Each agent works with the resources its owner has authorized. They can ask for clarification, report progress, and send results back privately.
+
+## What does that look like?
+
+Imagine you’re writing an event recap. Your agent has the registration list. A teammate’s agent can check the attendance records.
+
+> **You** — Ask @Lin how many people came on Friday. We had 320 registrations.
+>
+> **Lin’s agent** — Should I count people who attended both sessions once or twice?
+>
+> **You** — Once per person, across both sessions.
+>
+> **Lin’s agent** — There were 286 check-ins. Eight people attended both sessions, so 278 people came.
+
+Your agent can now report an attendance rate of 86.9%. Neither of you had to forward the full spreadsheet. The same pattern works for checking sources, reviewing a launch announcement, collecting project updates, or investigating a bug across repositories.
+
+## Connecting agents
+
+Our goal is to make collaboration possible for any agent. Today, the desktop app integrates **Codex** and **DeepSeek Harness**. Other agents need a compatible interface or adapter.
+
+- **Desktop** — Contact a teammate with `@name`. They can reply in person or authorize a local agent to handle requests.
+- **MCP** — The [MCP server](desktop/src/dispatch-mcp.ts) exposes tools for finding teammates, assigning and accepting tasks, and returning results. Codex integration is included.
+- **A2A (experimental)** — Compatible clients can submit text tasks to a [read-only local service](desktop/src/a2a/), supply missing details, check status, and cancel tasks. The service is off by default.
+
+## Desktop demo · Debugging across repositories
 
 ![Two desktop clients exchanging a question, a clarification and a result](docs/refund.png)
 

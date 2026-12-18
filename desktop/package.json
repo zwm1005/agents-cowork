@@ -1,7 +1,7 @@
 {
   "name": "agents-cowork",
   "version": "0.23.6",
-  "description": "Agents CoWork – 跨电脑、跨仓库的 AI 编程助手协作工具",
+  "description": "Agents CoWork – 让不同工具、不同设备上的 AI Agent 像同事一样协作",
   "private": true,
   "license": "AGPL-3.0-only",
   "author": "Agents CoWork",
