@@ -41,7 +41,9 @@
 - **MCP**　通过 [MCP 服务](desktop/src/dispatch-mcp.ts)查询成员、派发任务、接单和回传结果。当前已在 Codex 中集成。
 - **A2A（实验性）**　兼容的外部 Agent 可向[本机只读服务](desktop/src/a2a/)提交文本任务、补充信息、查询状态和取消任务。服务默认关闭。
 
-协作过程中可以查看送达、接单和执行进度。需要全组跟进时，可在任务中心公开派单、验收和归档。离开电脑后，也可以用手机网页继续自己已授权的会话。
+协作过程中可以查看送达、接单和执行进度。需要全组跟进时，可在任务中心公开派单、验收和归档。
+
+**手机端是 H5 网页（PWA）**。用手机浏览器打开自托管站点，配对电脑后就能查看和继续已授权的会话、审批操作或停止任务。也可以把网页添加到主屏幕，无需安装手机 App。
 
 ## 桌面演示 · 跨仓库联调
 
@@ -85,7 +87,6 @@ npm run smoke
 | [desktop](desktop/) | Electron、React、TypeScript，群聊、MCP、执行器和 WebRTC |
 | [backend](backend/) | 可选 Python / SQLite 群管理、任务中心和网页 |
 | [desktop/src/pwa](desktop/src/pwa/) · [网关](desktop/pwa-server/) | 手机网页、桌面连接服务和 OAuth 网关，需要自备兼容的身份服务 |
-| [ios](ios/) | SwiftUI 实验工程，真实连接支持局域网只读查看，另有演示模式 |
 | [desktop/src/a2a](desktop/src/a2a/) | 实验性只读 A2A 服务，默认关闭，仅支持文本及部分 JSON-RPC 操作 |
 
 完整测试、配置和打包见[自托管指南](docs/self-hosting.md)。提交问题前请移除凭据、真实用户信息、项目路径和配对码。

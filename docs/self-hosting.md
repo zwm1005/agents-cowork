@@ -83,18 +83,16 @@ npm run win
 
 群管理可同步群消息正文、成员和部分私信状态。公开派单会单独提交任务正文和负责人。仅私发的正文、截图和回复不会自动归档到群管理后台。
 
-## 4. 可选的手机网页
+## 4. 手机端（H5 / PWA）
 
-此功能需要自己部署网关和兼容的 OAuth 身份服务。仓库包含网关代码，不包含身份提供方。手机授权与群任务、桌面助手执行权限分开。
+用户直接在手机浏览器中访问站点，也可以把网页添加到主屏幕。无需安装手机 App。此功能需要自己部署网关和兼容的 OAuth 身份服务。仓库包含网关代码，不包含身份提供方。手机授权与群任务、桌面助手执行权限分开。
 
 - 在 [services.ts](../desktop/src/services.ts) 把 `mobile` 设为 `https://mobile.example.org/cowork/`，重新构建桌面应用。默认保留域名会禁用连接。桌面端出站连接同一站点的 `/cowork/tunnel`。
-- 在 macOS 的 `desktop/` 运行 `npm run pwa:build`。构建脚本使用 `sips` 生成图标，静态站点输出到仓库根目录的 `.build/pwa/web/cowork/`。
+- 在 `desktop/` 运行 `npm run pwa:build`。网页图标随 [PWA 源码](../desktop/src/pwa/icons/) 提供，静态站点输出到仓库根目录的 `.build/pwa/web/cowork/`。
 - Python 3.12 环境安装 [网关依赖](../desktop/pwa-server/requirements-wss.txt)。设置 `COWORK_ORIGIN=https://mobile.example.org`，并在 `CREDENTIALS_DIRECTORY` 指向的受限目录中提供 `gateway.json`，字段为 `clientId` 和 `clientSecret`。前者必须为 `agents-cowork-h5`，后者由身份服务生成。
 - 运行 `python3 desktop/pwa-server/gateway.py`。按 [Nginx 示例](../desktop/pwa-server/nginx-cowork.conf) 配置同源 HTTPS、静态文件和 WebSocket。将身份服务的 `/oauth2/` 路径发布到相同来源。HTTP 和 WebSocket 后端只监听本机的 8119 和 8120 端口。
 - OAuth 服务需要授权码和 PKCE、刷新、内省、撤销以及 JWKS。回调为 `/cowork/callback`。网关校验 RS256、同源签发者、受众 `agents-cowork-api`、应用 `agents-cowork`、客户端 ID、数字用户 ID 以及 `cowork.read` 和 `cowork.execute`。对接前核对 [gateway.py 的 verify 函数](../desktop/pwa-server/gateway.py)。
 - 保持电脑唤醒并运行应用。手机配对时核对两端短码，再按设备与工作区授权。先在无敏感内容的测试工作区验证。
-
-原生 iPhone 工程独立于手机网页。用 Xcode 打开 [CoWork.xcodeproj](../ios/CoWork.xcodeproj)，选择模拟器和演示数据。真实连接只支持局域网直连 Mac 及只读查看。
 
 ## 5. 开发验证
 

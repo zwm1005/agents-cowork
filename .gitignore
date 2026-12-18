@@ -7,9 +7,6 @@ release/
 runtime/
 test-output/
 coverage/
-DerivedData/
-xcuserdata/
-*.xcuserstate
 *.tsbuildinfo
 __pycache__/
 *.py[cod]

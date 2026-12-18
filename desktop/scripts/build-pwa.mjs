@@ -1,5 +1,4 @@
 import { build } from 'esbuild'
-import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -28,13 +27,8 @@ for (const name of ['index.html', 'manifest.webmanifest']) {
   copyFileSync(src + name, web + name)
 }
 for (const size of [180, 192, 512]) {
-  execFileSync('sips', [
-    '-Z',
-    String(size),
-    '../ios/CoWork/Assets.xcassets/AppIcon.appiconset/AppIcon.png',
-    '--out',
-    web + 'icon-' + size + '.png',
-  ])
+  const icon = 'icon-' + size + '.png'
+  copyFileSync(src + 'icons/' + icon, web + icon)
 }
 const worker = readFileSync(src + 'sw.js', 'utf8')
 const hash = createHash('sha256').update(worker)

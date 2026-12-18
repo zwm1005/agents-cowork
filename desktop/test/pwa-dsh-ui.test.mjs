@@ -40,10 +40,7 @@ async function openPhone(t) {
   page.setDefaultTimeout(6000)
   const assets = new Map(outputFiles.map((f) => [basename(f.path), Buffer.from(f.contents)]))
   assets.set('index.html', readFileSync('src/pwa/index.html'))
-  assets.set(
-    'icon-180.png',
-    readFileSync('../ios/CoWork/Assets.xcassets/AppIcon.appiconset/AppIcon.png')
-  )
+  assets.set('icon-180.png', readFileSync('src/pwa/icons/icon-180.png'))
   await page.route('**/*', (route) => {
     const key = basename(new URL(route.request().url()).pathname)
     const type = { js: 'text/javascript', css: 'text/css', png: 'image/png', html: 'text/html' }

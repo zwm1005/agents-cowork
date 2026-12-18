@@ -22,10 +22,17 @@
     "productName": "Agents CoWork",
     "appId": "io.github.zwm1005.agentscowork",
     "files": [
-      "build/**/*",
       "package.json",
-      "!build/agent.cjs",
-      "!build/dispatch-mcp.cjs"
+      "build/main.cjs",
+      "build/application.cjs",
+      "build/preload.cjs",
+      "build/index.html",
+      "build/view.js",
+      "build/view.css",
+      "build/tray.png",
+      "build/mark.svg",
+      "build/LICENSE.txt",
+      "build/NOTICE.txt"
     ],
     "asar": true,
     "directories": {

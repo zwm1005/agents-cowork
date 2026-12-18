@@ -1,14 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, sign, randomUUID } from 'node:crypto'
-import { request } from 'node:https'
+import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { realpathSync } from 'node:fs'
 import { build } from 'esbuild'
 
 const bundle = await build({
   stdin: {
-    contents: "export * from './src/mobile/catalog';export * from './src/mobile/bridge'",
+    contents: "export * from './src/mobile/catalog'",
     resolveDir: process.cwd(),
   },
   platform: 'node',
@@ -22,7 +21,7 @@ new Function('module', 'exports', 'require', bundle.outputFiles[0].text)(
   mod.exports,
   createRequire(import.meta.url)
 )
-const { Catalog, AccessLost, MissingThread, MobileBridge, certificate, messages } = mod.exports
+const { Catalog, AccessLost, MissingThread, messages } = mod.exports
 
 function example() {
   const path = realpathSync('.')
@@ -141,103 +140,6 @@ test('个人会话 · 排除工具、思考、图片和隐藏回复，遮蔽常�
   assert.equal(result.length, 2)
   assert.ok(!JSON.stringify(result).includes('PRIVATE'))
   assert.match(result[1].text, /截断/)
-})
-
-test('个人连接 · 拒绝错误签名、重复挑战、重复配对、释放后的设备和非只读方法', async (t) => {
-  const { catalog } = example()
-  const info = await catalog.list()
-  const identity = await certificate()
-  let approved = 0,
-    changed = 0,
-    saved
-  const hooks = {
-    confirm: async () => {
-      approved++
-      return true
-    },
-    changed: (state) => {
-      changed++
-      saved = state
-    },
-  }
-  let bridge = new MobileBridge(catalog, identity, hooks)
-  t.after(() => bridge.close())
-  await bridge.start('127.0.0.1')
-  const { link } = bridge.invite({ owner: info.owner, projects: [info.projects[0].fingerprint] })
-  const [, , , host, port, pin, invite] = link.split('/')
-  const send = (body) =>
-    new Promise((ok, fail) => {
-      const req = request(
-        {
-          host,
-          port,
-          servername: 'cowork.local',
-          ca: identity.cert,
-          agent: false,
-          path: body ? '/v1' : '/challenge',
-          method: body ? 'POST' : 'GET',
-        },
-        (res) => {
-          let value = ''
-          res.on('data', (chunk) => {
-            value += chunk
-          })
-          res.on('end', () => ok({ status: res.statusCode, ...JSON.parse(value) }))
-        }
-      )
-      req.on('error', fail)
-      req.end(body ? JSON.stringify(body) : undefined)
-    })
-  const keys = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-  const { privateKey, publicKey } = keys()
-  const key = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
-  const signed = async (fields, priv = privateKey) => {
-    const { nonce } = await send()
-    const data = JSON.stringify({ ...fields, pin, nonce })
-    return { data, signature: sign('sha256', Buffer.from(data), priv).toString('base64') }
-  }
-  const pair = { op: 'pair', invite, key }
-  assert.equal((await send(await signed(pair, keys().privateKey))).status, 401)
-  const { grant } = await send(await signed(pair))
-  assert.ok(grant)
-  assert.equal((await send(await signed(pair))).status, 410)
-  const read = { op: 'snapshot', grant }
-  assert.equal((await send(await signed(read, keys().privateKey))).status, 403)
-  const once = await signed(read)
-  assert.equal((await send(once)).projects.length, 1)
-  assert.equal((await send(once)).status, 401)
-  const queued = await signed(read)
-  bridge.close()
-  bridge = new MobileBridge(catalog, saved.identity, hooks)
-  await bridge.start(saved.host, saved.port, saved.grant)
-  assert.equal((await send(queued)).status, 401)
-  const result = await send(await signed(read))
-  assert.equal(result.projects.length, 1)
-  const thread = result.threads[1]
-  const page = await send(
-    await signed({ op: 'history', grant, thread: thread.id, project: thread.project })
-  )
-  assert.ok(page.cursor && page.cursor !== 'internal')
-  assert.equal(
-    (
-      await send(
-        await signed({
-          op: 'history',
-          grant,
-          thread: result.threads[0].id,
-          project: thread.project,
-          cursor: page.cursor,
-        })
-      )
-    ).status,
-    409
-  )
-  assert.equal((await send(await signed({ op: 'thread/start', grant }))).status, 400)
-  assert.equal((await send(await signed({ ...read, cwd: '/tmp' }))).status, 400)
-  assert.equal((await send(await signed({ op: 'unlink', grant }))).status, 200)
-  assert.equal((await send(await signed(read))).status, 403)
-  assert.equal(approved, 1)
-  assert.equal(changed, 2)
 })
 
 test('手机会话 · 新建只用本机根目录，续聊核对归属及活动轮次', async () => {

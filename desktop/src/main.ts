@@ -46,7 +46,6 @@ import { DispatchHost } from './dispatch-host'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { promisify } from 'node:util'
 import { Background } from './background'
-import { MobileWindow } from './mobile/window'
 import { WindowsPhone } from './pwa/windows-phone'
 import { PhoneAdmin } from './pwa/desktop-admin'
 import { History } from './history'
@@ -95,7 +94,6 @@ let alerts = true
 let automaticUpdates = true
 let history: History
 let incoming: Registry | undefined
-let mobile: MobileWindow | undefined
 const windows = process.platform === 'win32'
 // 开发与自动化环境始终使用隔离配置，不接触用户的 Codex。
 const codexHome = development
@@ -1187,9 +1185,6 @@ export function start(
       handlers()
       startPhoneHost()
       watchNetwork()
-      if (process.platform === 'darwin') {
-        mobile = new MobileWindow(codexHome, locateCodex, data, codexProxy.network)
-      }
       Menu.setApplicationMenu(
         Menu.buildFromTemplate([
           {
@@ -1197,7 +1192,6 @@ export function start(
             submenu: [
               { role: 'about' },
               { label: '手机配对…', visible: !!phoneAdmin, click: openPhone },
-              { label: '我的 iPhone（原生版）…', visible: !!mobile, click: () => mobile?.open() },
               { type: 'separator' },
               { role: 'hide' },
               { role: 'quit' },
@@ -1245,7 +1239,6 @@ export function start(
     updates?.close()
     winPhone?.close()
     phoneHost?.kill('SIGTERM')
-    mobile?.stop()
     background.close()
     dispatchHost.close()
     resetAll()

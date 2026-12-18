@@ -8,7 +8,6 @@ import {
   readdirSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import './build-mobile.mjs'
 
 mkdirSync('build', { recursive: true })
 mkdirSync('runtime', { recursive: true })
