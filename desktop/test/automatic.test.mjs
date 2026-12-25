@@ -397,7 +397,7 @@ test('MCP · 搬迁 0.9 自动配置，保留用户配置、备份和停用行�
   assert.equal(readFileSync(cfg, 'utf8'), active)
   assert(active.startsWith(custom))
   assert(
-    parse(active).mcp_servers.tandem_dispatch.command.includes('/Applications/Agents CoWork.app/')
+    parse(active).mcp_servers.cowork.command.includes('/Applications/Agents CoWork.app/')
   )
   assert(
     readdirSync(base)
@@ -610,7 +610,10 @@ test('追问 · 只读分析可以多次问清缺项，保留原图，权限不�
   assert.equal((await runner.enqueue(next)).kind, 'manual')
   for (const question of ['请提供你的密码', 'token=PRIVATE_VALUE', 'a'.repeat(801)]) {
     decision = { intent: 'unclear', question }
-    assert.equal((await runner.enqueue(next)).kind, 'manual')
+    const result = await runner.enqueue(next)
+    assert.equal(result.kind, 'manual')
+    assert.match(result.note, question.length > 800 ? /800/ : /敏感信息/)
+    assert.doesNotMatch(result.note, /PRIVATE_VALUE/)
   }
   assert.equal(bindings.length, 1)
   const lost = new Automatic(

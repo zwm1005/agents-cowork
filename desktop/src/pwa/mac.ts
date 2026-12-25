@@ -1,13 +1,17 @@
-import { createServer as createSocket, connect } from 'node:net'
+import { createServer as createSocket, connect, type Socket } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { findMacCodex } from '../mac-codex'
 import { macDsh } from './dsh-mac'
 import { openPhoneService } from './phone-service'
-import { CodexProxy } from '../codex-network'
+import { CodexProxy, DshProxy } from '../codex-network'
 import { desktopNetwork, macSystemProxy } from './mac-network'
+import { adminMessageLimit } from './management'
 import type { State } from './link'
+import { managedAgentBridge } from './agent-bridge'
+import { agentRollout } from '../agents/rollout'
+import { bindPhoneAdmin, publishPhoneCoordination } from '../agents/phone-workspace'
 
 const dir = join(homedir(), 'Library/Application Support/Agents CoWork PWA')
 const file = join(dir, 'mac.json')
@@ -48,9 +52,34 @@ async function main() {
   if (!['desktop', 'serve', 'check'].includes(cmd)) {
     throw Error()
   }
-  const dsh = await macDsh()
+  const managed = cmd === 'desktop'
+  function requireDesktop() {
+    if (managed && !process.connected) {
+      throw Error('桌面连接已断开')
+    }
+  }
+  requireDesktop()
+  const dsh = await macDsh(
+    managed
+      ? () => desktopNetwork('dsh')
+      : new DshProxy(dir, process.env.DSH_HOME || join(homedir(), '.dsh'), macSystemProxy).network
+  )
   const home = process.env.CODEX_HOME || join(homedir(), '.codex')
   const binary = await findMacCodex('/Applications/Codex.app').catch(() => '')
+  requireDesktop()
+  const initializing = (socket: Socket) => socket.destroy()
+  const admin = createSocket(initializing)
+  if (cmd !== 'check') {
+    await bindPhoneAdmin(dir, admin)
+    // 初始化失败也需释放本进程已取得的通道，避免残留路径阻断桌面写入。
+    process.once('exit', () => {
+      if (admin.listening) {
+        admin.close()
+      }
+    })
+    publishPhoneCoordination(dir, !managed)
+  }
+  // 先离线初始化，复核托管 IPC 后才允许登记网关。
   const service = await openPhoneService(
     binary,
     home,
@@ -58,10 +87,10 @@ async function main() {
     () =>
       cmd === 'desktop' && !existsSync(file) ? undefined : JSON.parse(readFileSync(file, 'utf8')),
     save,
-    cmd === 'check',
-    cmd === 'desktop' && process.connected
-      ? desktopNetwork
-      : new CodexProxy(dir, home, macSystemProxy).network
+    true,
+    managed ? () => desktopNetwork('codex') : new CodexProxy(dir, home, macSystemProxy).network,
+    dir,
+    managed && agentRollout().phone ? managedAgentBridge() : undefined
   )
   const { state, catalog, codex, tasks, link, registry } = service
   if (cmd === 'check') {
@@ -85,17 +114,20 @@ async function main() {
     }
     return
   }
-  if (existsSync(sock)) {
-    unlinkSync(sock)
+  if (managed && !process.connected) {
+    admin.close()
+    service.close()
+    throw Error('桌面连接已断开')
   }
-  const admin = createSocket((c) => {
+  admin.off('connection', initializing)
+  admin.on('connection', (c) => {
     c.on('error', () => {})
     c.setTimeout(15000, () => c.destroy())
     let message = ''
     c.setEncoding('utf8')
     c.on('data', async (d) => {
       message += d
-      if (Buffer.byteLength(message) > 160 * 1024) {
+      if (Buffer.byteLength(message) > adminMessageLimit) {
         c.destroy()
         return
       }
@@ -118,7 +150,7 @@ async function main() {
           action === 'review'
             ? await link.review(value, () => !c.destroyed && !c.writableEnded)
             : action === 'list'
-              ? { ...(await link.management()), connected: registry.connected }
+              ? { ...(await link.management(value === true)), connected: registry.connected }
               : link.admin(action, value)
         if (action !== 'list') {
           await registry.sync()
@@ -128,8 +160,7 @@ async function main() {
         c.end()
       }
     })
-  }).listen(sock)
-  console.log('Mac 手机服务已启动')
+  })
   let stopping = false
   const stop = (code = 0) => {
     if (stopping) {
@@ -141,11 +172,13 @@ async function main() {
     // 给 app-server 时间处理 turn/interrupt 和子进程退出。
     setTimeout(() => process.exit(code), 2600)
   }
-  if (cmd === 'desktop' && process.connected) {
-    process.on('disconnect', () => stop())
+  if (managed) {
+    process.once('disconnect', () => stop())
   }
   process.on('SIGTERM', () => stop())
   process.on('SIGINT', () => stop())
+  registry.start()
+  console.log('Mac 手机服务已启动')
   setInterval(() => {
     tasks.sweep()
     if (codex?.closed) {

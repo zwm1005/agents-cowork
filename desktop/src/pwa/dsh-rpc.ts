@@ -53,8 +53,39 @@ export function windowsDshCommand(binary: string, env: NodeJS.ProcessEnv, temp: 
   return { args: ['--expose-internals', cli], env: { ...clean, ELECTRON_RUN_AS_NODE: '1' } }
 }
 
+// Harness 通过 Electron 的 Node 运行时发起模型请求。只传代理变量，
+// 同时固定大小写，避免用户 .env、父进程变量或另一款 Agent 的配置改变路由。
+export function dshNetworkEnv(network: NodeJS.ProcessEnv = {}) {
+  const direct = network.NO_PROXY?.trim() === '*'
+  function route(value?: string) {
+    if (direct || !value) {
+      return ''
+    }
+    if (!/^(https?|socks5h?):\/\//i.test(value)) {
+      throw Error('DeepSeek Harness 需要 HTTP、HTTPS 或 SOCKS5 代理')
+    }
+    return value.replace(/^socks5h:/i, 'socks5:')
+  }
+  const all = route(network.ALL_PROXY)
+  const http = route(network.HTTP_PROXY ?? all)
+  const https = route(network.HTTPS_PROXY ?? all)
+  const enabled = !!(http || https)
+  const bypass = enabled ? (network.NO_PROXY ?? 'localhost,127.0.0.1,::1') : '*'
+  return {
+    HTTP_PROXY: http,
+    http_proxy: http,
+    HTTPS_PROXY: https,
+    https_proxy: https,
+    ALL_PROXY: all,
+    all_proxy: all,
+    NO_PROXY: bypass,
+    no_proxy: bypass,
+    NODE_USE_ENV_PROXY: enabled ? '1' : '0',
+  }
+}
+
 // 一轮一个子进程，一次只发送一个请求。等待 session/wait 期间也处理 SDK 的单次审批。
-export function dshRpc(q: RunInput, patch: string, message: Message) {
+export function dshRpc(q: RunInput, network: NodeJS.ProcessEnv, patch: string, message: Message) {
   const command =
     process.platform === 'win32'
       ? windowsDshCommand(q.binary, process.env, tmpdir())
@@ -69,6 +100,7 @@ export function dshRpc(q: RunInput, patch: string, message: Message) {
     shell: false,
     env: {
       ...command.env,
+      ...dshNetworkEnv(network),
       LANG: 'en_US.UTF-8',
       DSH_HOME: q.home,
       DSH_PERMISSION_MODE: 'workspace-write',

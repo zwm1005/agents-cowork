@@ -6,6 +6,7 @@ import { win32 as path } from 'node:path'
 import { promisify } from 'node:util'
 import { DshCatalog } from './mobile/dsh-catalog'
 import { runDsh } from './pwa/dsh-runner'
+import type { NetworkProvider } from './codex-network'
 import type { Runner } from './pwa/remote'
 import { sameWindowsFolder } from './windows-codex'
 
@@ -155,7 +156,7 @@ export async function findWindowsDsh(
   throw Error('无法确认本机 DeepSeek Harness 安装或配置')
 }
 
-export async function windowsDsh() {
+export async function windowsDsh(getNetwork?: NetworkProvider) {
   const dir = process.env.DSH_HOME || path.join(homedir(), '.dsh')
   if (!local(dir) || dir === path.parse(dir).root) {
     throw Error('请使用本机 DeepSeek 配置目录')
@@ -171,7 +172,7 @@ export async function windowsDsh() {
       throw Error('DeepSeek Harness 安装或配置已变更')
     }
     await input.validate()
-    await runDsh(input)
+    await runDsh(input, getNetwork)
   }
   return { binary, home, catalog, run }
 }

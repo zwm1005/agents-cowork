@@ -243,7 +243,7 @@ export class Reception {
       if (job.intent !== 'task') {
         return {
           error:
-            '请先根据语境用 tandem_classify 判断来信。仅明确需要行动并获本机用户同意的任务可接单。',
+            '请先根据语境用 cowork_classify 判断来信。仅明确需要行动并获本机用户同意的任务可接单。',
         }
       }
       if (job.result || previous?.sent) {

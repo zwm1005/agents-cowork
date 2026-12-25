@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { _electron } from 'playwright-core'
+import { checkDialogButton } from './dialog-controls.mjs'
 
 async function port() {
   const server = createServer().listen(0, '127.0.0.1')
@@ -18,7 +19,7 @@ async function port() {
   return value
 }
 test(
-  'A2A 桌面 · 独立授权、公开卡片、任务详情、取消、撤销、换目录和退出释放端口',
+  'A2A 桌面 · Agent 管理中分开控制两个调用方向、授权、查单、撤销和退出释放端口',
   { timeout: process.env.P2_FIXTURE ? 210000 : 110000 },
   async (t) => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'agent-e2e-')))
@@ -62,10 +63,30 @@ test(
     if (tls) {
       t.after(() => tls.close())
     }
-    const ui = page.locator('.agent-dialog')
+    const ui = page.getByRole('dialog', { name: '允许外部 Agent 调用 CoWork' })
     const click = (name) => ui.getByRole('button', { name, exact: true }).click()
-    await page.locator('.sidefoot .settings').filter({ hasText: '设置' }).click()
-    await page.locator('.agent-entry').click()
+    const menu = (name) => page.getByRole('button', { name, exact: true })
+    await menu('设置').click()
+    const settings = page.locator('.net-modal')
+    await settings.getByText('登录时启动', { exact: true }).waitFor()
+    assert.doesNotMatch(await settings.innerText(), /A2A|外部 Agent 调用/)
+    await menu('关闭').click()
+    const win = await app.browserWindow(page)
+    await win.evaluate((window) => window.setContentSize(840, 630))
+    await menu('Agent 管理').click()
+    await menu('AI 工具').click()
+    const services = page.getByRole('region', { name: 'A2A 服务' })
+    const outbound = services.getByRole('switch', { name: '允许 CoWork 调用远程 Agent' })
+    const manage = services.getByRole('button', { name: '管理外部 Agent 调用 CoWork' })
+    await services.getByText('允许外部 Agent 调用 CoWork', { exact: true }).waitFor()
+    assert.equal(await outbound.isChecked(), false)
+    assert.ok(await services.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    if (process.env.P2_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.P2_SCREENSHOTS, 'agents.png'), scale: 'css' })
+    }
+    await manage.click()
+    await ui.getByText('已关闭', { exact: true }).waitFor()
+    assert.equal(await ui.getByRole('button', { name: '开启服务' }).isDisabled(), true)
     await click('选择目录')
     await ui.getByText(root, { exact: true }).waitFor()
     await ui.locator('input[type="number"]').fill(String(listen))
@@ -73,12 +94,29 @@ test(
       await ui.locator('input[placeholder="留空仅供本机使用"]').fill(tls.origin)
     }
     await ui.locator('input[type="checkbox"]').check()
-    await click('开启只读服务')
+    await click('开启服务')
+    await ui.getByText('运行中', { exact: true }).waitFor()
+    await click('关闭服务设置')
+    await services.getByText('运行中', { exact: true }).waitFor()
+    assert.equal(await outbound.isChecked(), false)
+    await outbound.click()
+    await menu('开启调用').click()
+    await services.getByRole('switch', { checked: true }).waitFor()
+    assert.equal((await command({ op: 'status' })).running, true)
+    if (process.env.P2_SCREENSHOTS) {
+      await page.screenshot({ path: join(process.env.P2_SCREENSHOTS, 'running.png'), scale: 'css' })
+    }
+    await manage.click()
     await ui.getByText('运行中', { exact: true }).waitFor()
     await click('监听自检')
     await ui.getByText('本机监听和公开卡片检查通过。').waitFor()
     await ui.locator('summary').click()
     assert.ok((await ui.locator('pre').innerText()).includes('JSONRPC'))
+    await ui.evaluate((dialog) => {
+      dialog.scrollTop = dialog.scrollHeight
+    })
+    assert.ok(await ui.evaluate((dialog) => dialog.scrollTop > 0))
+    await checkDialogButton(page, '关闭服务设置')
     const card = await (await fetch(url + '/.well-known/agent-card.json')).json()
     assert.equal(card.supportedInterfaces[0].url, (tls?.origin ?? url) + '/a2a')
     await ui.locator('summary').click()
@@ -136,6 +174,15 @@ test(
     assert.equal((await post(a, 'GetTask', { id })).status, 401)
     await click('停止服务')
     await ui.getByText('已关闭', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await ui.waitFor({ state: 'hidden' })
+    await services.getByText('运行中', { exact: true }).waitFor({ state: 'hidden' })
+    assert.equal(await outbound.isChecked(), true)
+    await outbound.click()
+    await menu('关闭调用').click()
+    await services.getByRole('switch', { checked: false }).waitFor()
+    assert.equal((await command({ op: 'status' })).running, false)
+    await manage.click()
     await assert.rejects(fetch(url + '/.well-known/agent-card.json'))
     const second = join(home, 'another')
     mkdirSync(second)
@@ -147,9 +194,12 @@ test(
     await ui.getByText(second, { exact: true }).waitFor()
     assert.equal((await command({ op: 'status' })).callers.length, 0)
     await ui.locator('input[type="checkbox"]').check()
-    await click('开启只读服务')
+    await click('开启服务')
     await ui.getByText('运行中', { exact: true }).waitFor()
     assert.equal((await post(b, 'ListTasks', {})).status, 401)
+    await click('关闭服务设置')
+    await ui.waitFor({ state: 'hidden' })
+    await services.getByText('运行中', { exact: true }).waitFor()
     await app.close()
     app = undefined
     await assert.rejects(fetch(url + '/.well-known/agent-card.json'))

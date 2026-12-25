@@ -80,7 +80,7 @@ export function DshPicker({
       }}
     >
       <summary>DeepSeek Harness 工作区与历史</summary>
-      <p>历史仅在本机预览。选择工作区后，保存授权才会生效。</p>
+      <p>历史仅在本机预览。选择工作区后，点「保存设置」生效。</p>
       <div className="row">
         <select
           aria-label="DeepSeek 工作区"

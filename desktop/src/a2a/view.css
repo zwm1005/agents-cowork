@@ -1,19 +1,9 @@
-.agent-entry {
-  width: 100%;
-  justify-content: flex-start;
-  padding: 11px 4px;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-}
-.agent-entry span,
 .agent-dialog small,
 .agent-dialog p,
 .agent-title span {
   color: var(--muted);
   font-size: 13px;
 }
-.agent-entry span,
 .agent-title button,
 .agent-dialog .row strong + button,
 .agent-caller span + button,
@@ -25,10 +15,18 @@
   max-height: 90vh;
   border: 0;
   border-radius: 18px;
-  padding: 22px 26px;
+  padding: 0 26px 22px;
+  scroll-padding-top: 62px;
   color: var(--ink);
   box-shadow: 0 16px 70px #17171724;
   overflow-wrap: anywhere;
+}
+.agent-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 19px 0 7px;
+  background: white;
 }
 .agent-dialog::backdrop {
   background: #17171740;
@@ -50,7 +48,7 @@
   padding: 6px;
 }
 .agent-tabs {
-  margin: 14px 0;
+  margin: 4px 0 14px;
   background: var(--soft);
   border-radius: 10px;
   padding: 4px;

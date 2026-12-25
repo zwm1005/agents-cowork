@@ -9,11 +9,12 @@ import {
   ShieldCheck,
   SignOut,
   UserPlus,
-  UsersThree,
   X,
 } from '@phosphor-icons/react'
+import { AgentAvatar, GroupAvatar } from './avatars'
+import { label as uiText } from './language'
 import type { GroupInfo } from './group'
-import type { Presence, RoomCard } from './protocol'
+import { groupMode, groupModeNames, type GroupMode, type Presence, type RoomCard } from './protocol'
 import type { ReactNode } from 'react'
 import './group-panel.css'
 
@@ -22,19 +23,19 @@ export type Panel = 'members' | 'settings'
 export function Avatar({
   name,
   self = false,
-  group = false,
+  agent = false,
 }: {
+  agent?: boolean
   name: string
   self?: boolean
-  group?: boolean
 }) {
+  if (agent) {
+    return <AgentAvatar name={name} />
+  }
   const initial = Array.from(name.trim())[0]
   return (
-    <span
-      aria-hidden="true"
-      className={'chat-avatar' + (self ? ' self' : '') + (group ? ' group-avatar' : '')}
-    >
-      {group ? <UsersThree size={23} weight="fill" /> : (initial || '?').toLocaleUpperCase()}
+    <span aria-hidden="true" className={'chat-avatar' + (self ? ' self' : '')}>
+      {(initial || '?').toLocaleUpperCase()}
     </span>
   )
 }
@@ -57,6 +58,9 @@ function memberStatus(m: Presence, room: GroupInfo) {
 }
 
 type Props = {
+  agents?: ReactNode
+  agentCount?: number
+  separate?: () => void
   tab: Panel
   room: GroupInfo
   card?: RoomCard
@@ -67,9 +71,11 @@ type Props = {
   archiveStatus: 'off' | 'connecting' | 'online' | 'retry'
   close: () => void
   toggleAuto: (card: RoomCard) => void
+  setMode: (mode: GroupMode) => void
   edit: () => void
   mention: (m: Presence) => void
   invite: () => void
+  tools: () => void
   automatic: () => void
   choose: () => void
   leave: () => void
@@ -119,6 +125,9 @@ function Setting({
 
 export function GroupPanel({
   tab,
+  agents,
+  agentCount = 0,
+  separate,
   room,
   card,
   busy,
@@ -128,9 +137,11 @@ export function GroupPanel({
   archiveStatus,
   close,
   toggleAuto,
+  setMode,
   edit,
   mention,
   invite,
+  tools,
   automatic,
   choose,
   leave,
@@ -146,7 +157,7 @@ export function GroupPanel({
         <div className="panel-top">
           <h2 id="panel-heading">
             {members ? '群成员' : '群设置'}
-            {members && <small>{count}</small>}
+            {members && <small>{count + agentCount}</small>}
           </h2>
           <button className="header-icon" title="收起侧栏" aria-label="关闭侧栏" onClick={close}>
             <X size={18} />
@@ -197,7 +208,7 @@ export function GroupPanel({
                 </button>
               ))}
             </div>
-            {room.owner && (
+            {room.owner && !card?.personal && (
               <div className="panel-invite">
                 {code ? (
                   <button
@@ -237,6 +248,23 @@ export function GroupPanel({
                 )}
                 {code && room.until && (
                   <p className="member-tip">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void navigator.clipboard
+                          .writeText(
+                            '打开 Agents CoWork，选择「加入群聊」，输入群码 ' +
+                              code +
+                              '，请在 ' +
+                              new Date(room.until!).toLocaleTimeString() +
+                              ' 前使用。'
+                          )
+                          .then(() => flash('入群邀请已复制，请私下发送'))
+                          .catch(() => flash('复制失败'))
+                      }
+                    >
+                      复制入群邀请
+                    </button>
                     点击复制群码，有效至{' '}
                     {new Date(room.until).toLocaleTimeString('zh-CN', {
                       hour: '2-digit',
@@ -246,12 +274,18 @@ export function GroupPanel({
                 )}
               </div>
             )}
+            {agents}
             {count > 1 && <p className="member-tip">点击同事的头像或昵称即可私信。</p>}
           </div>
         ) : card ? (
           <div className="panel-content group-options">
+            {card.personal && separate && (
+              <button type="button" onClick={separate}>
+                另建协作群 · 不带入历史和授权
+              </button>
+            )}
             <div className="group-summary">
-              <Avatar name={card.title} group />
+              <GroupAvatar room={card} />
               <div>
                 <strong title={card.title}>{card.title}</strong>
                 <small>
@@ -280,39 +314,69 @@ export function GroupPanel({
                 onChange={() => toggleAuto(card)}
               />
             </label>
+            <div className="group-limit">
+              <label htmlFor="room-mode">群权限</label>
+              <select
+                id="room-mode"
+                disabled={busy || !card.owner}
+                value={card.mode ?? 'off'}
+                onChange={(e) => setMode(groupMode.parse(e.target.value))}
+              >
+                {groupMode.options
+                  .filter((mode) => card.personal || mode !== 'local')
+                  .map((mode) => (
+                    <option key={mode} value={mode}>
+                      {uiText(groupModeNames[mode])}
+                    </option>
+                  ))}
+              </select>
+              <small>
+                {card.personal
+                  ? '个人群仅限本机使用，无法邀请成员。'
+                  : card.owner
+                    ? '统一应用到群内所有 Agent，成员连接后同步。'
+                    : '群内所有 Agent 使用同一模式，仅群主可更改。'}
+              </small>
+              <small>
+                {card.mode === 'read'
+                  ? '只读分析使用群默认目录中的相关代码片段。'
+                  : card.mode === 'local'
+                    ? '在所选工作目录执行任务，按本机配置审批。'
+                    : '暂停自动处理，保留聊天记录。'}
+              </small>
+            </div>
             <Setting
-              id="automatic"
+              id="group-tools"
               icon={<ShieldCheck size={19} />}
-              title="自动执行"
-              onClick={automatic}
-              active={
-                paused
-                  ? !!(windows && card.local?.dsh?.length)
-                  : card.autoRead || !!card.allowed.length
-              }
+              title="只读 MCP 工具"
+              onClick={tools}
+              active={card.mode === 'read' && !!card.mcp}
               caption={
-                paused
-                  ? windows && card.local?.dsh?.length
-                    ? 'DeepSeek · 已授权 ' + card.local.dsh.length + ' 人'
-                    : windows
-                      ? '按成员设置'
-                      : '已暂停'
-                  : card.autoRead
-                    ? card.local
-                      ? '已开启 · 含本机执行'
-                      : '已开启 · 只读分析'
-                    : card.allowed.length
-                      ? '已授权 ' + card.allowed.length + ' 人'
-                      : '已关闭'
+                card.mode !== 'read'
+                  ? '仅只读分析时生效'
+                  : card.mcp
+                    ? card.mcp.server + ' · ' + card.mcp.tools.length + ' 项'
+                    : '本机未选择工具'
+              }
+            />
+            <Setting
+              id="group-runtime"
+              icon={<GearSix size={19} />}
+              title="本机执行环境"
+              onClick={automatic}
+              caption={
+                card.mode === 'local' && card.harness
+                  ? 'DeepSeek Harness'
+                  : paused
+                    ? 'Codex 未启用'
+                    : 'Codex'
               }
             />
             <Setting
               id="group-workdir"
               icon={<FolderSimple size={19} />}
-              title={windows || card.local?.dsh?.length ? '本机工作目录' : 'Codex 工作目录'}
-              label={
-                windows || card.local?.dsh?.length ? '更改本机工作目录' : '更改 Codex 工作目录'
-              }
+              title={windows || card.harness ? '本机工作目录' : 'Codex 工作目录'}
+              label={windows || card.harness ? '更改本机工作目录' : '更改 Codex 工作目录'}
               caption={
                 card.workdir || !card.root.endsWith(card.id)
                   ? workdir.split(/[\\/]/).slice(-2).join('/')

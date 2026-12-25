@@ -4,7 +4,12 @@ import {
   FolderSimple,
   Plus,
   PencilSimple,
-  DotsThree,
+  SlidersHorizontal,
+  SidebarSimple,
+  DeviceMobile,
+  Cpu,
+  Tray,
+  ClockCounterClockwise,
   MagnifyingGlass,
   ImageSquare,
   At,
@@ -17,24 +22,29 @@ import {
   LockKey,
   ArrowSquareOut,
   ChatText,
+  Robot,
   ListChecks,
   X,
   SignOut,
   Trash,
   ShieldCheck,
 } from '@phosphor-icons/react'
+import { GroupAgents, type JoinPick } from './forum/projects'
+import { ForumPicker, PublicMessage, keyOf, useArchive as useForumArchive } from './forum/picker'
+import { historyKey, type ForumCommand, type ForumView } from './forum/wire'
 import { DshPicker } from './dsh-picker'
 import { AutoClient } from './auto-client'
 import { services, sourceUrl } from './services'
 import { useUpdates } from './updates/view'
 import { AccountButton, ServiceSettings, useServiceAccount } from './service-account'
-import { AgentSettings } from './a2a/view'
+import type { Tab } from './agents/settings-shared'
+import { AgentManager, openAgentManager, closeAgentManager } from './agents/settings'
 import { AgentActivity, useWork } from './tasks/work-view'
 import { directRequest } from './tasks/intake'
 import { useArchive } from './archive-client'
-import { Group, type GroupInfo } from './group'
+import { checkInvitation, Group, type GroupInfo } from './group'
 import type { RoomCard, SavedRoom } from './protocol'
-import { nickname, groupTitle, usesTeamRelay } from './protocol'
+import { nickname, groupTitle } from './protocol'
 import { completionOutcome } from './reception'
 import { suggestIntent } from './intent'
 import type { Outgoing } from './dispatch'
@@ -52,37 +62,52 @@ import {
   defaults,
   officialNetwork,
 } from './protocol'
-import { probeRelay, withRelayDefaults } from './link'
+import { ConnectionDiagnosis } from './diagnosis'
 import { Outbox, waiting } from './outbox'
 import type { RuntimeStatus, Arrival } from './protocol'
 import './view.css'
+import { AgentAvatar, GroupAvatar } from './avatars'
 import { GroupPanel, Avatar, type Panel } from './group-panel'
 import { MessageContent, MessageImage } from './message-content'
 import { MessageMeta, ReplyCard, timeline } from './message-timeline'
 import { clarificationPrefix, needsInput, replyBody } from './conversation'
 import { PhonePairing } from './pwa/phone-pairing'
-import { proxyAddress, type ProxyChoice, type ProxyInfo } from './proxy-address'
+import './workspace.css'
 
-const proxySources = {
-  codex: '自动 · Codex 配置',
-  environment: '自动 · 本机环境变量',
-  system: '自动 · 系统代理',
-  manual: '手动设置',
-  direct: '未检测到可用代理',
-  unavailable: '无法识别代理，可手动填写',
+function WorkspaceLink({
+  icon: Icon,
+  label,
+  active,
+  count,
+  hint,
+  onClick,
+}: {
+  icon: typeof Cpu
+  label: string
+  active: boolean
+  count?: number
+  hint?: string
+  onClick: () => void
+}) {
+  return (
+    <button
+      type="button"
+      className="workspace-link"
+      aria-label={label}
+      aria-current={active ? 'page' : undefined}
+      title={hint ? label + ' · ' + hint : label}
+      onClick={onClick}
+    >
+      <Icon size={19} />
+      <span>{label}</span>
+      {!!count && (
+        <b className="workspace-count" aria-label={count + ' 条待处理'}>
+          {count > 99 ? '99+' : count}
+        </b>
+      )}
+    </button>
+  )
 }
-
-function toggleProxy(proxy: ProxyInfo, enabled: boolean): ProxyChoice {
-  if (enabled) {
-    if (proxy.source === 'manual' || !proxy.address) {
-      return { mode: 'manual', address: proxy.address }
-    }
-    return { mode: 'auto' }
-  }
-  const address = proxy.source === 'manual' && proxyAddress(proxy.address)
-  return address ? { mode: 'off', address } : { mode: 'off' }
-}
-
 function Logo() {
   return <img className="logo" src="./mark.svg" alt="" />
 }
@@ -115,10 +140,15 @@ function SettingSwitch({
 const hintNames = { chat: '聊天', question: '可能是提问', task: '可能需要处理', unclear: '待判断' }
 const intentNames = { chat: '聊天', question: '提问', task: '待办', unclear: '待澄清' }
 const idle: Session = { phase: 'offline', info: '' }
+import { useLanguage, chooseLanguage, label as uiText, type Language } from './language'
 const desktop = window.desk
 const readable = (s: string) => s.split(/[\\/]/).slice(-2).join('/')
 type RoomRuntime = {
   group: Group
+  receipts?: Map<string, Set<string>>
+  supportsQuestions?: boolean
+  forum?: ForumView
+  links?: string
   worker: AutoClient
   outbox: Outbox
   items: Item[]
@@ -147,14 +177,12 @@ function App({
   const windows = windowsCodex !== undefined
   const harnessOnly = windowsCodex === false
   const profile = initial
+  const language = useLanguage()
   const [config, setConfig] = useState(net)
   const [relayNote, setRelayNote] = useState(relayWarning)
   const [selfHostedWarning, setSelfHostedWarning] = useState<string>()
   const [edit, setEdit] = useState(net)
   const connectionFields = useRef<HTMLDetailsElement>(null)
-  const [customRelay, setCustomRelay] = useState(false)
-  const builtIn = usesTeamRelay(edit) && !customRelay
-  const displayNet = builtIn ? withRelayDefaults(edit) : edit
   const [s, setState] = useState<Session>(idle)
   const [modal, setModal] = useState<
     '' | 'rename' | 'net' | 'answer' | 'end' | 'group' | 'forget' | 'automatic'
@@ -181,8 +209,6 @@ function App({
   const [ask, setAsk] = useState(false)
   const updates = useUpdates(desktop, version)
   const [runtime, setRuntime] = useState<RuntimeStatus>()
-  const [diagnosis, setDiagnosis] = useState<string[]>([])
-  const [probing, setProbing] = useState(false)
   const [unread, setUnread] = useState(0)
   const [roomUnread, setRoomUnread] = useState<Record<string, number>>({})
   const visible = useRef(document.hasFocus())
@@ -201,6 +227,7 @@ function App({
   }, [items])
   const [target, setTarget] = useState<Item>()
   const [body, setBody] = useState('')
+  const [assignment, assign] = useState<string>()
   const [onlyPrivate, setOnlyPrivate] = useState(false)
   const [report, setReport] = useState('')
   const [history, setHistory] = useState(false)
@@ -216,47 +243,145 @@ function App({
     }
     connected.current
       .get(card.id)
-      ?.worker.policy(card.id, codex ? card.allowed : windows ? (card.local?.dsh ?? []) : [])
+      ?.worker.groupPolicy(
+        card.id,
+        card.mode === 'read' && !card.personal && codex ? card.allowed : [],
+        card.revision
+      )
   }
-  // 每位成员只能选择一种本机助手，未设置本机助手时沿用只读分析。
-  const [localModes, setLocalModes] = useState(new Map<string, 'local' | 'dsh'>())
-  const localDevices = [...localModes.keys()]
-  const dshDevices = localDevices.filter((id) => localModes.get(id) === 'dsh')
-  function changeMode(id: string, mode: string) {
-    setGrantFailure(undefined)
-    setLocalModes((previous) => {
-      const next = new Map(previous)
-      if (mode === 'local' || mode === 'dsh') {
-        next.set(id, mode)
-      } else {
-        next.delete(id)
-      }
-      return next
-    })
-  }
+  const [harness, setHarness] = useState(false)
+  const [joinPicks, pickMembers] = useState<JoinPick[]>([])
+
+  const [personal, setPersonal] = useState(false)
   const [workdir, setWorkdir] = useState('')
   const [image, setImage] = useState<string>()
   const [loadingImage, setLoadingImage] = useState(false)
   const filePicker = useRef<HTMLInputElement>(null)
-  const [autoRead, setAutoRead] = useState(false)
-  const [selectedDevices, setSelectedDevices] = useState<string[]>([])
   const [grantFailure, setGrantFailure] = useState<GrantFailure>()
   const [preferred, setPreferred] = useState(codexApp)
   const group = useRef<Group | null>(null)
   const connected = useRef(new Map<string, RoomRuntime>())
   const activeRuntime = useRef<RoomRuntime | null>(null)
   const [room, setRoom] = useState<GroupInfo>()
-  const otherDevices = room?.members.filter((m) => !m.me).map((m) => m.device) ?? []
-  const trusted = autoRead ? otherDevices : selectedDevices
-  const [jumpTo, setJumpTo] = useState('')
-  useLayoutEffect(() => {
-    if (jumpTo) {
-      const node = document.getElementById(jumpTo)
-      node?.focus({ preventScroll: true })
-      node?.scrollIntoView({ block: 'center' })
-      setJumpTo('')
+  const [recipientMenu, recipients] = useState(false)
+  useEffect(() => {
+    pickMembers([])
+    recipients(false)
+  }, [room?.roomId, panel, modal])
+  const [directory, showDirectory] = useState<ForumView>()
+  const [picker, showPicker] = useState(false)
+  const [targets, chooseAgents] = useState<string[]>([])
+  const [question, composeQuestion] = useState('')
+  const [publishing, setPublishing] = useState(false)
+  const archive = useForumArchive(
+    directory && directory.room === room?.roomId ? directory : undefined,
+    filter
+  )
+  const board = archive.data
+  const references = useRef(new Map<string, string>())
+  const drafts = useRef(new Map<string, string>())
+  const [forward, setForward] = useState<{ from: string; text: string }>()
+  const draftKey = (keys: string[]) =>
+    JSON.stringify([board?.room, ...keys.map((key) => historyKey(board, key)).sort()])
+  const historyTargets = new Set(targets.map((key) => historyKey(board, key)))
+  const asking = targets.length > 0
+  function writeDraft(value: string) {
+    const map = drafts.current
+    const key = draftKey(targets)
+    map.delete(key)
+    if (!value.startsWith(references.current.get(key) ?? '')) {
+      references.current.delete(key)
     }
-  }, [jumpTo])
+    if (value) {
+      map.set(key, value)
+    }
+    if (map.size > 128) {
+      const oldest = map.keys().next().value!
+      references.current.delete(oldest)
+      map.delete(oldest)
+    }
+    composeQuestion(value)
+  }
+  function pickAgents(keys: string[], quote?: string) {
+    if (follow || loadingImage || publishing || image) {
+      flash('请先完成追问或处理截图')
+      return
+    }
+    const key = draftKey(keys)
+    let next = drafts.current.get(key) ?? ''
+    if (quote) {
+      if (
+        next &&
+        next !== quote &&
+        !window.confirm('替换所选 Agent 的现有草稿？取消会保留原文。')
+      ) {
+        return
+      }
+      next = quote
+      references.current.set(key, quote)
+      drafts.current.set(key, next)
+    }
+    recipients(false)
+    chooseAgents(keys)
+    composeQuestion(next)
+    showPicker(false)
+    setForward(undefined)
+    composer.current?.focus()
+  }
+  const reference = references.current.get(draftKey(targets))
+  const chosen = board?.agents.filter((a) => a.enabled && targets.includes(keyOf(a))) ?? []
+  const canAsk =
+    board &&
+    !board.paused &&
+    chosen.length === targets.length &&
+    chosen.every((a) => a.device !== board.self || a.ready)
+  const memberName = (device: string) =>
+    room?.members.find((m) => m.device === device)?.name ?? device
+  function clearSelection() {
+    setForward(undefined)
+    showPicker(false)
+    chooseAgents([])
+    composeQuestion('')
+  }
+  async function applyForum(runtime: RoomRuntime, cmd: ForumCommand) {
+    const { view, error } = await desktop.forum(cmd)
+    if (!error && !view && (cmd.op === 'sync' || cmd.op === 'receive')) {
+      return
+    }
+    if (error || !view) {
+      throw Error(error || '无法读取群内问答')
+    }
+    if (runtime.closed || runtime.roomId !== view.room) {
+      return
+    }
+    runtime.forum = view
+    if (activeRuntime.current === runtime) {
+      showDirectory(view)
+    }
+  }
+  function refreshForum(runtime: RoomRuntime, force = false, poll = false) {
+    const id = runtime.roomId
+    if (
+      !id ||
+      !runtime.supportsQuestions ||
+      !runtime.loaded ||
+      runtime.closed ||
+      !desktop.forum ||
+      !runtime.info?.ready
+    ) {
+      return
+    }
+    const peers = runtime.group.forumPeers()
+    const key = peers.map((p) => runtime.group.channel(p)).join(',')
+    if (force || key !== runtime.links) {
+      const same = runtime.links === key && !!runtime.forum
+      runtime.links = key
+      void applyForum(runtime, { op: 'sync', room: id, peers, poll: poll && same }).catch(() => {
+        runtime.links = undefined
+      })
+    }
+  }
+  const [jumpTo, setJumpTo] = useState('')
   function jumpToMessage(id: string) {
     setFilter('')
     setLimit(list.current.length * 2)
@@ -269,9 +394,19 @@ function App({
         items.map((item) => {
           const peer = item.peer && room?.members.find((m) => m.device === item.peer)
           return peer && peer.name !== item.peerName ? { ...item, peerName: peer.name } : item
-        })
+        }),
+        board?.personal && asking
+          ? {
+              ...board,
+              posts: board.posts.filter((p) =>
+                p.kind === 'question'
+                  ? p.to.some((a) => historyTargets.has(historyKey(board, a.device + '.' + a.ref)))
+                  : historyTargets.has(historyKey(board, p.by + '.' + p.ref))
+              ),
+            }
+          : board
       ),
-    [items, room?.members]
+    [items, room?.members, board, targets, asking]
   )
   const rows = useMemo(() => {
     const query = filter.trim().toLowerCase()
@@ -289,6 +424,48 @@ function App({
   // 官方信令与任务中心独立部署。未启用任务中心时也不轮询或显示离线提示。
   const workEnabled = !config.official || !!services.tasks
   const work = useWork(desktop, room?.ready && workEnabled ? room.roomId : undefined, items)
+  const [agentTab, setAgentTab] = useState<Tab>()
+  const [approvalCount, setApprovalCount] = useState(0)
+  const [pairCount, setPairCount] = useState(0)
+  const [deviceTarget, setDeviceTarget] = useState<HTMLDivElement | null>(null)
+  const [phoneButtonTarget, setPhoneButtonTarget] = useState<HTMLDivElement | null>(null)
+  const [compact, setCompact] = useState(false)
+  const pairingAvailable = windows || codexApp !== undefined
+  const chatShown = !agentTab && !work.opened
+  const chatVisible = useRef(true)
+  useLayoutEffect(() => {
+    chatVisible.current = chatShown
+    if (chatShown && visible.current) {
+      setUnread(0)
+    }
+    if (!chatShown) {
+      setPanel(null)
+    }
+  }, [chatShown])
+  function showChat() {
+    closeAgentManager()
+    if (work.opened) {
+      work.close()
+    }
+  }
+  useLayoutEffect(() => {
+    if (jumpTo) {
+      if (!chatShown) {
+        showChat()
+        return
+      }
+      const node = document.getElementById(jumpTo)
+      node?.focus({ preventScroll: true })
+      node?.scrollIntoView({ block: 'center' })
+      setJumpTo('')
+    }
+  }, [jumpTo, chatShown])
+  function changeAgentTab(next?: Tab) {
+    setAgentTab(next)
+    if (next && work.opened) {
+      work.close()
+    }
+  }
   const [saved, setSaved] = useState<RoomCard[]>([])
   const [forget, setForget] = useState<RoomCard>()
   const [storageError, setStorageError] = useState(false)
@@ -313,12 +490,8 @@ function App({
     if (!currentRoom) {
       return
     }
-    const grant = currentRoom.local
-    setAutoRead(!harnessOnly && currentRoom.autoRead)
-    setSelectedDevices(harnessOnly ? (grant?.dsh ?? []) : currentRoom.allowed)
     setWorkdir(path)
-    const local = harnessOnly ? grant?.dsh : grant?.devices
-    setLocalModes(new Map(local?.map((id) => [id, grant?.dsh?.includes(id) ? 'dsh' : 'local'])))
+    setHarness(currentRoom.harness ?? false)
     dialog('automatic')
   }
   async function chooseWorkdir(fromSidebar = false) {
@@ -347,6 +520,21 @@ function App({
       setBusy(false)
     }
   }
+  useEffect(
+    () =>
+      desktop.onAgentChange?.(() => {
+        void desktop
+          .roomList()
+          .then((rows) => {
+            setSaved(rows)
+            for (const card of rows) {
+              applyPolicy(card)
+            }
+          })
+          .catch(() => setStorageError(true))
+      }),
+    []
+  )
   async function reloadRooms(auto = false) {
     try {
       const rows = await desktop.roomList()
@@ -381,8 +569,11 @@ function App({
     list.current = runtime.items
     setItems(runtime.items)
     setRoom(runtime.info)
+    clearSelection()
+    showDirectory(runtime.forum)
     setHistory(false)
     setBody('')
+    assign(undefined)
     setOnlyPrivate(false)
     setImage(undefined)
     setFollow(undefined)
@@ -395,7 +586,6 @@ function App({
         ? {
             phase: 'ready',
             info: '',
-            route: runtime.info.members.filter((m) => m.online).length + ' 人在线',
           }
         : { phase: 'connecting', info: runtime.info?.notice ?? '正在恢复群连接' }
     )
@@ -448,38 +638,35 @@ function App({
   }
   const [alias, setAlias] = useState(() => localStorage.getItem('tandem.alias') || '')
   const [pin, setPin] = useState('')
-  const [joinOnly, setJoinOnly] = useState(false)
+  type GroupAction = 'menu' | 'create' | 'join'
+  const [groupStep, setGroupStep] = useState<GroupAction | 'verify' | 'name'>('menu')
+  const [loginForInvite, setLoginForInvite] = useState(false)
+  const codeComplete = /^\d{8}$/.test(pin)
+  const askForPin = groupStep === 'join' || groupStep === 'verify'
+  const choosingGroup = modal === 'group' && groupStep === 'menu'
+  useEffect(() => {
+    if (modal !== 'group' || groupStep !== 'verify') {
+      return
+    }
+    return checkInvitation(
+      config,
+      pin,
+      () => {
+        setAlias('')
+        setGroupStep('name')
+      },
+      (message, needsLogin) => {
+        setLoginForInvite(!!needsLogin)
+        setNote(message)
+        setGroupStep('join')
+      }
+    )
+  }, [modal, groupStep, config, pin])
   const pendingJoin = useRef<{ code: string; until: number } | undefined>(undefined)
   const composer = useRef<HTMLTextAreaElement>(null)
   const list = useRef<Item[]>([])
   const [registration, setRegistration] = useState<Registration>()
   const [autoDispatch, setAutoDispatch] = useState(false)
-  const [proxy, setProxy] = useState<ProxyInfo & { choice?: ProxyChoice }>()
-  const [proxyRefresh, setProxyRefresh] = useState(0)
-  useEffect(() => {
-    if (modal !== 'net') {
-      return
-    }
-    let cancelled = false
-    void desktop
-      .codexProxy(proxyRefresh > 0)
-      .then((info) => {
-        if (!cancelled) {
-          setProxy({
-            ...info,
-            choice: proxyRefresh && info.source !== 'unavailable' ? { mode: 'auto' } : undefined,
-          })
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setProxy({ enabled: false, address: '', source: 'unavailable' })
-        }
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [modal, proxyRefresh])
   useEffect(() => {
     if (modal !== 'net') {
       return
@@ -525,13 +712,15 @@ function App({
   const offline = s.phase === 'offline'
   const active = live || history
   const project = currentRoom?.project ?? 'orders-demo'
-  function enter(card?: RoomCard) {
+  function enter(card?: RoomCard, action: GroupAction = 'menu') {
+    showChat()
     if (busy || (card && currentRoom?.id === card.id)) {
       return
     }
     if (card) {
       void resume(card)
     } else {
+      setGroupStep(action)
       dialog('group')
     }
   }
@@ -551,6 +740,7 @@ function App({
   const account = useServiceAccount(
     !!config.official,
     modal === 'net',
+    !!room?.members.some((member) => !member.me && member.reachable),
     () => {
       for (const runtime of connected.current.values()) {
         runtime.group.recover(true)
@@ -567,9 +757,7 @@ function App({
     if (serviceLocked || account.pending || busy || official === !!edit.official) {
       return
     }
-    setDiagnosis([])
     setNote('')
-    setCustomRelay(false)
     setSelfHostedWarning(undefined)
     if (official === !!config.official) {
       setEdit(config)
@@ -594,25 +782,23 @@ function App({
   }
   function dialog(mode: typeof modal, t?: Item) {
     if (mode === 'group') {
+      setPersonal(false)
       pendingJoin.current = undefined
+      setAlias(localStorage.getItem('tandem.alias') || '')
     }
     if (mode === 'net' && modal !== 'net') {
       // 首次绘制时就清掉已取消的设置，避免短暂显示上一次未保存的选择。
       setRegistration(undefined)
-      setProxy(undefined)
-      setProxyRefresh(0)
       setRuntime(undefined)
-      setDiagnosis([])
     }
     setModal(mode)
     setGrantFailure(undefined)
     setTarget(t)
     setNote('')
     setPin('')
-    setJoinOnly(false)
+    setLoginForInvite(false)
     setTitle('')
     setEdit(config)
-    setCustomRelay(false)
     setSelfHostedWarning(undefined)
     setReport('')
     setAsk(false)
@@ -679,6 +865,22 @@ function App({
     worker.current.manual(id, original.peer, text, observation)
   }
   function receive(runtime: RoomRuntime, m: Frame, peer?: string) {
+    if (
+      !runtime.closed &&
+      runtime.loaded &&
+      runtime.roomId &&
+      peer &&
+      m.type === 'group' &&
+      m.event.kind === 'forum'
+    ) {
+      void applyForum(runtime, {
+        op: 'receive',
+        room: runtime.roomId,
+        peer,
+        data: m.event.data,
+      }).catch(() => {})
+      return
+    }
     if (runtime.closed || m.type === 'group' || m.type === 'bye' || m.type === 'intro') {
       return
     }
@@ -690,6 +892,22 @@ function App({
       }
     }
     const prev = rows.find((i) => i.id === m.id)
+    if (
+      peer &&
+      prev?.mine &&
+      prev.type === 'chat' &&
+      !prev.peer &&
+      m.type === 'ack' &&
+      m.for === 'chat' &&
+      prev.project === m.project
+    ) {
+      const waiting = runtime.receipts?.get(prev.id)
+      if (waiting?.delete(peer) && waiting.size === 0) {
+        runtime.receipts?.delete(prev.id)
+        patch((rows) => rows.map((row) => (row === prev ? { ...row, ack: true } : row)))
+      }
+      return
+    }
     if (prev && peer) {
       if (prev.peer !== peer) {
         return
@@ -829,7 +1047,7 @@ function App({
         void runtime.worker.receive(m.id, peer, m.text, m.image, m.replyTo)
       }
     }
-    if (activeRuntime.current === runtime && !visible.current) {
+    if (activeRuntime.current === runtime && (!visible.current || !chatVisible.current)) {
       setUnread((n) => n + 1)
     } else if (activeRuntime.current !== runtime && runtime.roomId) {
       setRoomUnread((previous) => ({
@@ -837,9 +1055,7 @@ function App({
         [runtime.roomId!]: (previous[runtime.roomId!] ?? 0) + 1,
       }))
     }
-    if (!peer || m.type !== 'chat') {
-      sendBack({ type: 'ack', for: m.type, project: m.project, id: m.id })
-    }
+    sendBack({ type: 'ack', for: m.type, project: m.project, id: m.id })
   }
   function startGroup(host: boolean, record?: SavedRoom, select = true, invite = pin) {
     if (record && connected.current.has(record.id)) {
@@ -866,6 +1082,7 @@ function App({
       dialog('')
       setImage(undefined)
       setBody('')
+      assign(undefined)
       setOnlyPrivate(false)
       setHistory(false)
       historyRoom.current = ''
@@ -892,6 +1109,7 @@ function App({
           return
         }
         runtime.info = next
+        refreshForum(runtime)
         runtime.worker.flush()
         runtime.outbox.flush(runtime.items)
         if (activeRuntime.current === runtime) {
@@ -901,7 +1119,6 @@ function App({
               ? {
                   phase: 'ready',
                   info: '',
-                  route: next.members.filter((m) => m.online).length + ' 人在线',
                 }
               : { phase: 'connecting', info: next.notice, verify: next.verify }
           )
@@ -932,22 +1149,39 @@ function App({
       (m, peer) => receive(runtime, m, peer),
       desktop.mcpState,
       async (data, activate) => {
-        const cards = await desktop.roomSave(data, activate && activeRuntime.current === runtime)
+        let cards = await desktop.roomSave(data, activate && activeRuntime.current === runtime)
         if (runtime.closed) {
           return
         }
         runtime.roomId = data.id
         connected.current.set(data.id, runtime)
-        const card = cards.find((c) => c.id === data.id)!
+        let card = cards.find((c) => c.id === data.id)!
         if (!runtime.loaded) {
           const [info, records] = await Promise.all([
             desktop.dispatchInfo(),
             desktop.readHistory(data.id),
           ])
+          // 读历史时可能在群工具页面改了配置，不能恢复过期版本。
+          cards = await desktop.roomList()
+          const latestCard = cards.find((c) => c.id === data.id)
+          if (!latestCard) {
+            return
+          }
+          card = latestCard
           if (runtime.closed) {
             return
           }
           runtime.loaded = true
+          if (!record && host && joinPicks.length && card.revision) {
+            void desktop
+              .projects({ op: 'join', room: data.id, revision: card.revision, projects: joinPicks })
+              .then((r) => {
+                if (r.error) {
+                  flash('群已创建，Agent 未加入。' + r.error)
+                }
+              })
+              .catch(() => flash('群已创建，请在群成员中核对 Agent。'))
+          }
           runtime.items = records
           runtime.worker.restore(records)
           applyPolicy(card, info.mode === 'on')
@@ -955,7 +1189,12 @@ function App({
             historyRoom.current = data.id
             list.current = records
             setItems(records)
-            if (info.mode !== 'on' && !harnessOnly && !(windows && card.local?.dsh?.length)) {
+            if (
+              card.mode !== 'off' &&
+              info.mode !== 'on' &&
+              !harnessOnly &&
+              !(card.mode === 'local' && card.harness)
+            ) {
               flash(
                 info.mode === 'conflict'
                   ? 'MCP 配置冲突，请检查「设置」'
@@ -966,10 +1205,14 @@ function App({
         } else {
           applyPolicy(card)
         }
+        runtime.supportsQuestions = !!card.mode
+        if (runtime.supportsQuestions) {
+          refreshForum(runtime, true)
+        }
         setSaved(cards)
         setStorageError(false)
       },
-      !record && host ? title.trim() || '协作群' : undefined
+      !record && host ? title.trim() || (personal ? '个人群' : '协作群') : undefined
     )
     runtime = {
       group: g,
@@ -988,13 +1231,15 @@ function App({
       connected.current.set(record.id, runtime)
     }
     if (select) {
+      clearSelection()
+      showDirectory(undefined)
       activeRuntime.current = runtime
       group.current = g
       worker.current = runtime.worker
       outbox.current = runtime.outbox
     }
     void g
-      .start(host ? undefined : invite, record)
+      .start(host ? undefined : invite, record, host && personal ? 'personal' : 'team')
       .catch(() => g.close('无法恢复或保存群身份，请检查系统密钥存储'))
   }
   useEffect(() => {
@@ -1005,6 +1250,47 @@ function App({
     }
     const offNetwork = desktop.onNetwork(reconnect)
     const offSettings = desktop.onSettings((action) => openSettings.current(action))
+    const stopForum = desktop.onForum?.(({ room, peer, data }) => {
+      const runtime = connected.current.get(room)
+      if (!runtime?.loaded || runtime.closed) {
+        return
+      }
+      if (peer && data) {
+        runtime.group.publish(peer, data)
+      } else {
+        void applyForum(runtime, { op: 'view', room }).catch(() => {})
+      }
+    })
+    const stopPosts = desktop.onAnnouncement?.(({ room, id, body }) => {
+      const runtime = connected.current.get(room)
+      if (!runtime?.loaded || runtime.closed || !runtime.info?.ready) {
+        return 'noPeers'
+      }
+      if (runtime.items.some((row) => row.id === id)) {
+        return 'uncertain'
+      }
+      const message = { type: 'chat' as const, id, text: body, project: runtime.group.project }
+      const online = runtime.info.members.filter((m) => !m.me && m.online)
+      let count = 0
+      for (const member of online) {
+        try {
+          runtime.group.send(member.device, message)
+          count++
+        } catch {}
+      }
+      if (!count) {
+        return 'noPeers'
+      }
+      try {
+        updateRuntime(runtime, (items) => [
+          ...items,
+          { ...message, fromMobile: true, mine: true, at: Date.now() },
+        ])
+      } catch {
+        return 'uncertain'
+      }
+      return count === online.length ? 'published' : 'some'
+    })
     const offArrival = desktop.onArrival((message, jump) => {
       const runtime = connected.current.get(message.room)
       if (!runtime) {
@@ -1026,7 +1312,7 @@ function App({
     })
     const offVisible = desktop.onVisibility((shown) => {
       visible.current = shown
-      if (shown) {
+      if (shown && chatVisible.current) {
         setUnread(0)
       }
     })
@@ -1042,11 +1328,31 @@ function App({
       for (const runtime of connected.current.values()) {
         runtime.worker.flush()
         runtime.outbox.flush(runtime.items)
+        refreshForum(runtime, true, true)
       }
     }, 5000)
     const offAccepted = desktop.onAccepted((e) => {
       const runtime = connected.current.get(e.room)
       if (!runtime || runtime.closed) {
+        return
+      }
+      if (e.device === profile.device) {
+        updateRuntime(
+          runtime,
+          (rows) =>
+            rows.map((row) =>
+              row.id === e.id && row.mine && !row.result
+                ? {
+                    ...row,
+                    ...(e.progress
+                      ? { progress: { ...e.progress, receivedAt: Date.now() } }
+                      : { accepted: true, automation: 'running' as const }),
+                    ...(e.threadId ? { threadId: e.threadId } : {}),
+                  }
+                : row
+            ),
+          true
+        )
         return
       }
       if (!e.progress) {
@@ -1169,6 +1475,8 @@ function App({
     return () => {
       stopDispatch()
       offSettings()
+      stopForum?.()
+      stopPosts?.()
       offArrival()
       offVisible()
       offDelivery()
@@ -1216,12 +1524,20 @@ function App({
       if (e.key === 'Escape') {
         if (modal) {
           dialog('')
+        } else if (!chatShown) {
+          showChat()
         } else if (panel) {
           setPanel(null)
         } else if (searchOpen) {
           closeSearch()
         }
-      } else if (active && !modal && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+      } else if (
+        chatShown &&
+        active &&
+        !modal &&
+        (e.metaKey || e.ctrlKey) &&
+        e.key.toLowerCase() === 'f'
+      ) {
         e.preventDefault()
         setPanel(null)
         setSearchOpen(true)
@@ -1230,7 +1546,7 @@ function App({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [active, modal, panel, searchOpen])
+  }, [active, modal, panel, searchOpen, chatShown, work.opened])
   async function attach(file: File) {
     const active = group.current
     if (!active || !/^image\/(png|jpeg|webp)$/.test(file.type) || file.size > 25_000_000) {
@@ -1270,6 +1586,7 @@ function App({
     }
   }
   function beginFollow(item: Item) {
+    clearSelection()
     if (loadingImage || (follow && follow.id !== item.id && (body.trim() || image))) {
       flash('请先完成或取消当前输入')
       return
@@ -1301,12 +1618,142 @@ function App({
     isRequest &&
     group.current?.target(addressed[1], true)
   )
-  const publicTask = canAssign && work.directMode === 'auto' && !onlyPrivate
+  const assignmentError =
+    assignment && !follow && !asking
+      ? work.directMode !== 'auto'
+        ? '当前群没有开启自动派单，可改为私信。'
+        : image
+          ? '截图仅支持私信。'
+          : !addressed
+            ? '请填写任务正文。'
+            : group.current?.target(addressed[1], true)?.device !== assignment
+              ? '负责人已变化，请重新选择。'
+              : !isRequest
+                ? '正文不符合公开派单条件，请核对内容或改为私信。'
+                : ''
+      : ''
+  const publicTask = !assignmentError && canAssign && work.directMode === 'auto' && !onlyPrivate
   const workShare: Item['workShare'] =
     canAssign && !onlyPrivate ? (publicTask ? 'auto' : 'manual') : undefined
+  async function askPersonal(card: RoomCard, text: string) {
+    const runtime = activeRuntime.current
+    if (
+      !runtime ||
+      runtime.roomId !== card.id ||
+      !card.personal ||
+      !card.revision ||
+      card.mode === 'off'
+    ) {
+      flash('当前已暂停执行，可在群设置中更改群权限')
+      return
+    }
+    const device = profile.device
+    const id = cleanID()
+    const request = {
+      room: card.id,
+      device,
+      id,
+      project: card.project,
+      text,
+      image,
+      replyTo: follow?.id,
+      agentRevision: card.revision,
+    }
+    const patch = (changes: Partial<Item>) =>
+      updateRuntime(runtime, (rows) => rows.map((m) => (m.id === id ? { ...m, ...changes } : m)))
+    try {
+      updateRuntime(runtime, (rows) => [
+        ...rows,
+        {
+          type: 'task',
+          id,
+          text,
+          project: card.project,
+          replyTo: follow?.id,
+          image,
+          peer: device,
+          peerName: card.name,
+          mine: true,
+          ack: true,
+          reported: true,
+          automation: 'checking',
+          agentRevision: card.revision,
+          at: Date.now(),
+        },
+      ])
+      setBody('')
+      setImage(undefined)
+      if (follow) {
+        endFollow()
+      }
+      latest()
+      const reply = await desktop.runAuto(request)
+      if (reply.kind === 'result') {
+        patch({
+          result: reply.text,
+          resultAt: Date.now(),
+          threadId: reply.threadId,
+          automation: 'sent',
+          autoNote: reply.note,
+        })
+      } else {
+        patch({
+          automation: 'manual',
+          autoNote: reply.kind === 'manual' ? reply.note : '未执行，请补充任务内容',
+          cancelled: true,
+        })
+      }
+    } catch {
+      if (runtime.items.some((m) => m.id === id)) {
+        patch({
+          automation: 'manual',
+          cancelled: true,
+          autoNote: '任务已停止，请检查群权限和本机执行环境',
+        })
+      }
+    }
+  }
+  function remind(old: string, who: string) {
+    const existing = old.match(/^\[提醒 ([^\]]+)\] /)
+    const names = new Set(existing?.[1].split('、'))
+    names.add(who)
+    return '[提醒 ' + [...names].join('、') + '] ' + old.slice(existing?.[0].length ?? 0)
+  }
   function post() {
+    if (assignmentError) {
+      flash(assignmentError)
+      return
+    }
+    recipients(false)
+    if (asking) {
+      const runtime = activeRuntime.current
+      if (!board || !runtime || publishing || !question.trim() || !live || !canAsk) {
+        return
+      }
+      setPublishing(true)
+      void applyForum(runtime, {
+        op: 'ask',
+        room: board.room,
+        text: question.trim(),
+        to: chosen.map(({ device, name, ref }) => ({ device, name, ref })),
+      })
+        .then(() => {
+          if (activeRuntime.current === runtime) {
+            writeDraft('')
+            pinned.current = true
+            latest()
+          }
+        })
+        .catch((e) => flash(e.message))
+        .finally(() => setPublishing(false))
+      return
+    }
     let text = body.trim()
     if (!live || !text || loadingImage) {
+      return
+    }
+    if (currentRoom?.personal) {
+      void askPersonal(currentRoom, text)
       return
     }
     if (follow) {
@@ -1380,9 +1827,11 @@ function App({
         const msg = { type: 'chat' as const, id, project, text }
         const recipients = room?.members.filter((m) => m.online && !m.me) ?? []
         let sent = 0
+        const waiting = new Set<string>()
         for (const member of recipients) {
           try {
             send(msg, member.device)
+            waiting.add(member.device)
             sent++
           } catch {}
         }
@@ -1392,46 +1841,19 @@ function App({
         }
         if (sent < recipients.length) {
           flash('部分成员未收到群消息')
+        } else if (activeRuntime.current) {
+          const receipts = (activeRuntime.current.receipts ??= new Map<string, Set<string>>())
+          receipts.set(id, waiting)
+          if (receipts.size > 256) {
+            receipts.delete(receipts.keys().next().value!)
+          }
         }
         update((old) => [...old, { ...msg, mine: true, at: Date.now() }])
       }
       setBody('')
+      assign(undefined)
       setOnlyPrivate(false)
       return
-    }
-  }
-  async function diagnose() {
-    setProbing(true)
-    const current = group.current
-    try {
-      const [local, relay, paths] = await Promise.all([
-        desktop.runtime(),
-        probeRelay(edit),
-        current?.diagnostics(),
-      ])
-      const age = (ms: number) =>
-        ms < 60000 ? Math.max(0, Math.floor(ms / 1000)) + ' 秒' : Math.floor(ms / 60000) + ' 分钟'
-      const oldest = pending.reduce((min, m) => Math.min(min, m.resultAt ?? m.at), Date.now())
-      const heartbeat = local.heartbeat
-        ? ' · 最近心跳 ' + age(Date.now() - local.heartbeat) + '前'
-        : ' · 暂无心跳'
-      if (current === group.current) {
-        setDiagnosis([
-          ...(paths ?? ['群信令 · 当前未加入群聊']),
-          'TURN · ' + relay,
-          '本机 MCP · ' +
-            (local.mcp === 'connected' ? '已连接' : local.mcp === 'enabled' ? '已启用' : '未连接') +
-            heartbeat,
-          '待送达 ' +
-            pending.length +
-            ' 条' +
-            (pending.length ? ' · 最早已等 ' + age(Date.now() - oldest) : ''),
-        ])
-      }
-    } catch {
-      setDiagnosis(['无法读取诊断信息，请重试'])
-    } finally {
-      setProbing(false)
     }
   }
   async function chooseCodex(automatic = false) {
@@ -1442,7 +1864,7 @@ function App({
       if (typeof result === 'object') {
         setPreferred(result.preferred)
         setGrantFailure(undefined)
-        flash(automatic ? '已恢复自动查找 Codex' : '已保存 Codex 位置，成员授权未变更')
+        flash(automatic ? '已恢复自动查找 Codex' : '已保存 Codex 位置')
       } else if (result === 'invalid') {
         setGrantFailure('mac_unverified')
       } else if (result === 'write') {
@@ -1463,36 +1885,18 @@ function App({
       setNote('')
       setGrantFailure(undefined)
       try {
-        const updated = await desktop.roomAllow(
-          currentRoom.id,
-          trusted,
-          localDevices.length
-            ? {
-                path: workdir,
-                devices: localDevices,
-                ...(dshDevices.length ? { dsh: dshDevices } : {}),
-              }
-            : undefined,
-          !localDevices.length && workdir !== savedWorkdir ? workdir : undefined,
-          autoRead
-        )
-        if (group.current?.roomId === currentRoom.id) {
-          if (!updated.ok) {
-            setGrantFailure(updated.reason)
-            return
-          }
-          const card = updated.cards.find((c) => c.id === currentRoom.id)!
-          applyPolicy(card)
-          setSaved(updated.cards)
-          dialog('')
-          flash(
-            workdir !== savedWorkdir
-              ? '已保存本群工作目录和授权设置'
-              : card.autoRead || card.allowed.length
-                ? '已更新本群自动执行授权'
-                : '已关闭本群自动执行'
-          )
+        const updated = await desktop.roomWorkspace(currentRoom.id, workdir, harness)
+        if (!updated.ok) {
+          setGrantFailure(updated.reason)
+          return
         }
+        setSaved(updated.cards)
+        const card = updated.cards.find((row) => row.id === currentRoom.id)
+        if (card) {
+          applyPolicy(card)
+        }
+        dialog('')
+        flash('已保存本机执行环境')
       } catch {
         setGrantFailure('ipc')
       } finally {
@@ -1516,7 +1920,13 @@ function App({
       return
     }
     if (modal === 'group') {
-      startGroup(!pin && !joinOnly)
+      if (groupStep === 'join' && codeComplete) {
+        setNote('')
+        setLoginForInvite(false)
+        setGroupStep('verify')
+      } else if (groupStep === 'name' || groupStep === 'create') {
+        startGroup(groupStep === 'create')
+      }
       return
     }
     if (modal === 'rename' && currentRoom && group.current) {
@@ -1551,20 +1961,12 @@ function App({
       return
     }
     if (modal === 'net') {
-      if (proxyRefresh && !proxy) {
-        return
-      }
       const networkChanged = edit !== config
       if (
         serviceLocked &&
         (!!config.official !== !!edit.official || config.broker !== edit.broker)
       ) {
         setNote('切换服务前请先暂离所有群')
-        return
-      }
-      if (proxy?.choice?.mode === 'manual' && !proxyAddress(proxy.address)) {
-        setNote('请输入有效端口或代理地址，例如 7897 或 http://127.0.0.1:7897，不含账号和密码。')
-        document.getElementById('codex-proxy-address')?.focus()
         return
       }
       if (networkChanged && !configSchema.safeParse(edit).success) {
@@ -1604,9 +2006,6 @@ function App({
             setNote('登录启动未生效，请检查系统的登录项设置')
             return
           }
-        }
-        if (proxy?.choice) {
-          await desktop.saveCodexProxy(proxy.choice)
         }
         const saved = networkChanged ? await desktop.saveNet(edit) : true
         if (networkChanged) {
@@ -1667,7 +2066,7 @@ function App({
   }, [!!room])
   const privateName = followName ?? (room && body.trimStart().match(/^@([^\s]+)/u)?.[1])
   const pendingPeers = room?.members.filter((m) => m.online && !m.reachable) ?? []
-  const retryLogin = config.official && account.state?.loginAvailable !== false && (
+  const retryLogin = config.official && account.state?.loginAvailable === true && (
     <button
       type="button"
       className="text"
@@ -1679,12 +2078,59 @@ function App({
   )
   return (
     <div className="window">
-      <aside>
-        <div className="chrome" />
-        <div className="brand">
+      <aside className={'workspace-sidebar' + (compact ? ' compact' : '')}>
+        <div className="chrome">
+          <button
+            className="workspace-toggle"
+            onClick={() => setCompact(!compact)}
+            aria-expanded={!compact}
+            title={compact ? '展开菜单' : '收起菜单'}
+          >
+            <SidebarSimple size={18} />
+          </button>
+        </div>
+        <button
+          type="button"
+          className="brand"
+          title={'Agents CoWork v' + version}
+          aria-label="返回群聊"
+          onClick={showChat}
+        >
           <Logo />
           <strong>Agents CoWork</strong>
           <small className="version">v{version}</small>
+        </button>
+        <div className="workspace-menu" role="navigation" aria-label="工作台">
+          <WorkspaceLink
+            label="任务中心"
+            icon={ListChecks}
+            active={work.opened && !agentTab}
+            count={work.unread}
+            hint={work.status}
+            onClick={() => {
+              closeAgentManager()
+              work.open()
+            }}
+          />
+          <WorkspaceLink
+            label="待我审批"
+            icon={Tray}
+            active={agentTab === 'approvals'}
+            count={approvalCount}
+            onClick={() => openAgentManager('approvals')}
+          />
+          <WorkspaceLink
+            label="Agent 管理"
+            icon={Cpu}
+            active={agentTab === 'agents' || agentTab === 'groups'}
+            onClick={() => openAgentManager()}
+          />
+          <WorkspaceLink
+            label="执行记录"
+            icon={ClockCounterClockwise}
+            active={agentTab === 'runs'}
+            onClick={() => openAgentManager('runs')}
+          />
         </div>
         <div className="section">
           <span>群聊</span>
@@ -1698,70 +2144,83 @@ function App({
           </button>
         </div>
         <nav aria-label="群聊列表">
-          {saved.map((card) => (
-            <div
-              className={'saved-row' + (currentRoom?.id === card.id ? ' current' : '')}
-              key={card.id}
-            >
-              <button
-                className="resume"
-                title={card.title + ' · ' + card.id.slice(0, 8).toUpperCase() + ' · ' + card.name}
-                aria-current={currentRoom?.id === card.id ? 'page' : undefined}
-                disabled={busy || (!offline && !live)}
-                onClick={() => enter(card)}
+          {saved.map((card) => {
+            const selected = currentRoom?.id === card.id
+            const count = selected ? unread : roomUnread[card.id]
+            const duplicate = saved.some((x) => x.id !== card.id && x.title === card.title)
+            return (
+              <div
+                className={'saved-row' + (selected && chatShown ? ' current' : '')}
+                key={card.id}
               >
-                <Avatar name={card.title} group />
-                <span>
-                  <b>{card.title}</b>
-                  <small>
-                    {saved.some((x) => x.id !== card.id && x.title === card.title)
-                      ? card.id.slice(0, 6).toUpperCase() + ' · '
-                      : ''}
-                    {card.count} 人 · {card.name}
-                    {card.owner ? ' · 群主' : ''}
-                  </small>
-                </span>
-              </button>
-              {!!roomUnread[card.id] && (
-                <b className="room-unread" aria-label={`${roomUnread[card.id]} 条新消息`}>
-                  {roomUnread[card.id] > 9 ? '9+' : roomUnread[card.id]}
-                </b>
-              )}
-              {currentRoom?.id === card.id ? (
                 <button
-                  className="profile-edit"
-                  title="修改群资料"
-                  aria-label="修改群资料"
-                  onClick={editProfile}
+                  className="resume"
+                  title={card.title + ' · ' + card.id.slice(0, 8).toUpperCase() + ' · ' + card.name}
+                  aria-current={selected && chatShown ? 'page' : undefined}
+                  aria-label={
+                    duplicate
+                      ? card.title + ' · ' + card.name + ' · ' + card.id.slice(0, 6)
+                      : card.title
+                  }
+                  disabled={busy || (!offline && !live)}
+                  onClick={() => enter(card)}
                 >
-                  <PencilSimple size={15} />
+                  <GroupAvatar room={card} />
+                  <span>
+                    <b>{card.title}</b>
+                    {duplicate && (
+                      <small>
+                        {card.id.slice(0, 6).toUpperCase()} · {card.name}
+                      </small>
+                    )}
+                  </span>
                 </button>
-              ) : (
-                <button
-                  className="forget"
-                  title="忘记群组"
-                  aria-label="忘记群组"
-                  disabled={busy || !offline}
-                  onClick={() => {
-                    setForget(card)
-                    dialog('forget')
-                  }}
-                >
-                  <Trash size={15} />
-                </button>
-              )}
-            </div>
-          ))}
+                {!!count && (
+                  <b className="room-unread" aria-label={`${count} 条新消息`}>
+                    {count > 9 ? '9+' : count}
+                  </b>
+                )}
+                {currentRoom?.id === card.id ? (
+                  <button
+                    className="profile-edit"
+                    title="修改群资料"
+                    aria-label="修改群资料"
+                    onClick={editProfile}
+                  >
+                    <PencilSimple size={15} />
+                  </button>
+                ) : (
+                  <button
+                    className="forget"
+                    title="忘记群组"
+                    aria-label="忘记群组"
+                    disabled={busy || !offline}
+                    onClick={() => {
+                      setForget(card)
+                      dialog('forget')
+                    }}
+                  >
+                    <Trash size={15} />
+                  </button>
+                )}
+              </div>
+            )
+          })}
           {!loadingRooms && !saved.length && <div className="no-groups">还没有群聊</div>}
         </nav>
         <div className="sidefoot">
           {updates.badge}
           {config.official && <AccountButton account={account} settings={() => dialog('net')} />}
-          {(windows || codexApp !== undefined) && (
-            <PhonePairing windows={windows} initiallyOpen={openPhone} />
-          )}
+          <WorkspaceLink
+            label="手机与权限"
+            icon={DeviceMobile}
+            active={agentTab === 'phone'}
+            count={pairCount}
+            onClick={() => openAgentManager('phone')}
+          />
           <button
             className="settings"
+            aria-label={pendingPeers.length ? undefined : '设置'}
             aria-description={updates.hint}
             onClick={() => dialog('net')}
             disabled={!offline && !room?.ready}
@@ -1770,12 +2229,13 @@ function App({
             }
           >
             <GearSix size={19} />
-            设置{updates.dot}
+            <span>设置</span>
+            {updates.dot}
             {pendingPeers.length > 0 && (
               <small className="pending-count">{pendingPeers.length} 人未连通</small>
             )}
           </button>
-          <div className="identity">
+          <div className="identity" title={profile.device}>
             <Desktop size={21} />
             <div>
               我的设备<code>{profile.device}</code>
@@ -1783,16 +2243,22 @@ function App({
           </div>
         </div>
       </aside>
-      <main className={active ? 'chat-main' : undefined}>
+      <main hidden={!chatShown} className={active ? 'chat-main' : undefined}>
         <header>
           <b className="room-name" title={currentRoom?.title}>
             {currentRoom?.title ?? (history ? '群聊记录' : '群聊')}
           </b>
-          {room?.ready && <span className="group-count">({room.members.length})</span>}
+          {room?.ready && (
+            <span className="group-count">
+              ({room.members.length + (board?.agents.length ?? 0)})
+            </span>
+          )}
           {!offline && (
             <span className={'tag ' + (live ? 'ok' : '')}>
               <PresenceDot online={live} />
-              {live ? s.route : '连接中'}
+              {live
+                ? (room?.members.filter((m) => m.online).length ?? 0) + uiText(' 人在线')
+                : '连接中'}
             </span>
           )}
           {live && n > 0 && <span className="task-count">{n} 项待完成</span>}
@@ -1840,7 +2306,7 @@ function App({
                     title="群设置"
                     onClick={() => togglePanel('settings')}
                   >
-                    <DotsThree size={24} weight="bold" />
+                    <SlidersHorizontal size={20} />
                   </button>
                 </>
               ) : (
@@ -1906,8 +2372,10 @@ function App({
                             : account.state?.kind === 'account'
                               ? '优先直连，网络受限时自动使用官方中继。'
                               : account.state?.kind === 'expired'
-                                ? '请登录以恢复协作。'
-                                : '无需注册即可体验。优先直连，网络受限时自动使用官方中继。'
+                                ? account.state.loginAvailable === true
+                                  ? '请登录以恢复协作。'
+                                  : '协作服务暂不可用，请检查服务设置。'
+                                : '无需登录，直接建群或用群码加入。优先 P2P 直连，网络受限时尝试中继。'
                           : '创建群聊，或使用群码加入。'}
                       </p>
                     </>
@@ -1920,31 +2388,27 @@ function App({
                       </button>
                     </p>
                   )}
-                  <button id="group-open" className="primary" onClick={() => enter()}>
+                  <button
+                    id="group-open"
+                    className="primary"
+                    onClick={() => enter(undefined, 'create')}
+                  >
                     <UserPlus size={18} />
-                    {config.official ? '创建群聊' : '创建或加入群聊'}
+                    创建群聊
                   </button>
-                  {config.official && (
-                    <button
-                      id="group-join"
-                      onClick={() => {
-                        enter()
-                        setJoinOnly(true)
-                      }}
-                    >
-                      输入群码加入
-                    </button>
-                  )}
+                  <button id="group-join" onClick={() => enter(undefined, 'join')}>
+                    加入群聊
+                  </button>
                   {s.info && (
                     <div className="msg" role="status">
-                      {s.info}
+                      {uiText(s.info)}
                       {s.needsLogin && retryLogin}
                     </div>
                   )}
                 </>
               ) : (
                 <>
-                  <h2>{s.info}</h2>
+                  <h2>{uiText(s.info)}</h2>
                   {s.verify && (
                     <div className="check">
                       <ShieldCheck size={20} />
@@ -1992,7 +2456,28 @@ function App({
                 </div>
               </>
             )}
-            {work.bar}
+            {arrival && arrival.room === room?.roomId && (
+              <div className="arrival-anchor">
+                <div className="arrival" role="status">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      jumpToMessage(arrival.key)
+                      setArrival(undefined)
+                    }}
+                  >
+                    <Bell size={18} />
+                    <span>
+                      {uiText(arrival.title)} · @{arrival.from}
+                    </span>
+                    <b>查看</b>
+                  </button>
+                  <button type="button" aria-label="关闭提醒" onClick={() => setArrival(undefined)}>
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+            )}
             <div
               className="feed"
               ref={feed}
@@ -2003,29 +2488,87 @@ function App({
               }}
             >
               <div className="timeline">
+                {archive.older && (filter.trim() || allRows.length <= limit) && (
+                  <button
+                    className="older"
+                    disabled={archive.loading}
+                    onClick={() => {
+                      archive.more()
+                      setLimit((n) => n + 100)
+                    }}
+                  >
+                    {archive.loading
+                      ? '正在查找…'
+                      : archive.failed
+                        ? '重新加载'
+                        : filter.trim()
+                          ? '搜索更早的公开问答'
+                          : '加载更早的公开问答'}
+                  </button>
+                )}
                 {!filter.trim() && allRows.length > limit && (
                   <button type="button" className="older" onClick={() => setLimit((n) => n + 100)}>
                     加载更早的消息
                   </button>
                 )}
                 {filter.trim() && !rows.length && <div className="empty">没有匹配的记录</div>}
-                {items.length === 0 && !filter.trim() && (
+                {allRows.length === 0 && !filter.trim() && (
                   <div className="empty">
                     <ChatText size={40} weight="duotone" />
-                    <h2>开始群聊</h2>
+                    <h2>{currentRoom?.personal ? '个人群' : '开始群聊'}</h2>
                     <p>
-                      {work.directMode === 'auto'
-                        ? '@昵称 指定负责人，排查任务正文全群可见，闲聊仅私发。'
-                        : '直接发到群里，或用 @昵称 私信同事。'}
+                      {currentRoom?.personal
+                        ? '直接向本机 Agent 提问。可在群设置中切换执行模式。'
+                        : work.directMode === 'auto'
+                          ? '@昵称 指定负责人，排查任务正文全群可见，闲聊仅私发。'
+                          : '直接发到群里，或用 @昵称 私信同事。'}
                     </p>
                   </div>
                 )}
                 {rows.map((row) => {
+                  if (row.publicPost && board) {
+                    return (
+                      <PublicMessage
+                        key={row.key}
+                        stop={(cmd) =>
+                          void applyForum(activeRuntime.current!, cmd).catch((e) =>
+                            flash(e.message)
+                          )
+                        }
+                        reference={(target, quote, transfer) => {
+                          if (follow || publishing || loadingImage) {
+                            flash('请先完成当前操作')
+                            return
+                          }
+                          if (transfer) {
+                            setForward({ from: target, text: quote })
+                            showPicker(true)
+                            return
+                          }
+                          if (
+                            !board.agents.some(
+                              (a) =>
+                                keyOf(a) === target &&
+                                a.enabled &&
+                                (a.device !== board.self || a.ready)
+                            )
+                          ) {
+                            flash('原 Agent 已变化，请重新选择')
+                            return
+                          }
+                          pickAgents([target], quote)
+                        }}
+                        post={row.publicPost}
+                        state={board}
+                        label={memberName}
+                      />
+                    )
+                  }
                   const m = row.item
                   const parent = m.type === 'task' && m.replyTo ? byId.get(m.replyTo) : undefined
                   const child = continued.get(m.id)
                   const clarification = needsInput(m.result)
-                  const usingDsh = !m.mine && m.peer && currentRoom?.local?.dsh?.includes(m.peer)
+                  const usingDsh = currentRoom?.mode === 'local' && currentRoom.harness
                   return (
                     <article
                       key={row.key}
@@ -2034,6 +2577,13 @@ function App({
                       className={row.mine ? 'mine' : ''}
                     >
                       <Avatar
+                        agent={
+                          row.reply
+                            ? currentRoom?.personal ||
+                              m.automation === 'ready' ||
+                              m.automation === 'sent'
+                            : m.viaCodex
+                        }
                         self={row.mine}
                         name={row.mine ? currentRoom?.name || '我' : m.peerName || '同事'}
                       />
@@ -2084,6 +2634,9 @@ function App({
                           {m.type === 'chat' ? (
                             <div className="bubble">
                               <MessageContent text={m.text} />
+                              {m.mine && !m.peer && m.ack && (
+                                <small title="发送时在线的收件人均已确认收到">已送达</small>
+                              )}
                               {work.card(m)}
                             </div>
                           ) : !m.sample && !m.accepted && m.intent !== 'task' ? (
@@ -2148,7 +2701,7 @@ function App({
                               <div className="copy">
                                 <MessageContent text={m.text} />
                               </div>
-                              {!m.mine && m.threadId && (
+                              {(!m.mine || currentRoom?.personal) && m.threadId && (
                                 <button
                                   className="text"
                                   onClick={() =>
@@ -2184,6 +2737,9 @@ function App({
                           />
                         )}
                       {!row.reply && m.type === 'task' && work.card(m)}
+                      {!row.reply && currentRoom?.personal && m.mine && !m.result && m.autoNote && (
+                        <small className="lost-note">{m.autoNote}</small>
+                      )}
                       {!row.reply && m.mine && m.type === 'task' && !m.ack && (
                         <div className="message-actions">
                           <span>
@@ -2218,6 +2774,171 @@ function App({
             </div>
             {live && (
               <div className="composer">
+                {asking && reference && (
+                  <div className="follow-context">
+                    <details>
+                      <summary>查看引用 · {reference.slice(0, 36)}</summary>
+                      <pre>{reference}</pre>
+                    </details>
+                    <button
+                      type="button"
+                      disabled={publishing}
+                      onClick={() => {
+                        references.current.delete(draftKey(targets))
+                        writeDraft(question.slice(reference.length).trimStart())
+                      }}
+                    >
+                      取消引用
+                    </button>
+                  </div>
+                )}
+                {board?.personal && board.agents.length > 0 && (
+                  <div className="target-strip">
+                    <button type="button" disabled={publishing} onClick={clearSelection}>
+                      全部会话
+                    </button>
+                    {board.agents.map((a) => (
+                      <button
+                        type="button"
+                        key={keyOf(a)}
+                        disabled={
+                          !a.enabled ||
+                          !a.ready ||
+                          board.paused ||
+                          publishing ||
+                          !!follow ||
+                          loadingImage ||
+                          !!image
+                        }
+                        aria-pressed={targets.includes(keyOf(a))}
+                        onClick={() => pickAgents([keyOf(a)])}
+                      >
+                        <AgentAvatar name={a.name} portrait={a.avatar} />
+                        {a.name}
+                      </button>
+                    ))}
+                    <button type="button" onClick={() => togglePanel('members')}>
+                      管理成员
+                    </button>
+                  </div>
+                )}
+                {assignmentError && (
+                  <div className="follow-context">
+                    <span role="status">{assignmentError}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const member = room?.members.find((m) => m.device === assignment)
+                        if (!member) {
+                          flash('成员已离开，请重新选择')
+                          return
+                        }
+                        setBody((old) => '@' + member.name + ' ' + old.replace(/^@\S*\s*/, ''))
+                        assign(undefined)
+                        setOnlyPrivate(true)
+                      }}
+                    >
+                      改为私信
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        assign(undefined)
+                        setBody('')
+                        setOnlyPrivate(false)
+                      }}
+                    >
+                      取消派单
+                    </button>
+                  </div>
+                )}
+                {recipientMenu && room && !asking && !follow && !currentRoom?.personal && (
+                  <div className="recipient-menu">
+                    <div>
+                      <strong>选择收件人</strong>
+                      <button type="button" onClick={() => recipients(false)}>
+                        关闭
+                      </button>
+                    </div>
+                    {room.members
+                      .filter((m) => !m.me)
+                      .map((m) => (
+                        <div key={m.device}>
+                          <b>{m.name}</b>
+                          <button
+                            type="button"
+                            disabled={!m.online || !!image || /[@＠]/.test(body.replace(/^@$/, ''))}
+                            onClick={() => {
+                              setBody((old) => remind(old === '@' ? '' : old, m.name))
+                              recipients(false)
+                              composer.current?.focus()
+                            }}
+                          >
+                            群内提醒
+                          </button>
+                          {['私信', '指派任务'].map((action, i) => (
+                            <button
+                              type="button"
+                              key={action}
+                              disabled={!!i && !!privateName && body !== '@' && onlyPrivate}
+                              onClick={() => {
+                                assign(i ? m.device : undefined)
+                                setOnlyPrivate(!i)
+                                setBody((old) => '@' + m.name + ' ' + old.replace(/^@\S*\s*/, ''))
+                                recipients(false)
+                                composer.current?.focus()
+                              }}
+                            >
+                              {action}
+                            </button>
+                          ))}
+                        </div>
+                      ))}
+                    {board && (
+                      <button
+                        type="button"
+                        disabled={!!image || loadingImage || publishing}
+                        onClick={() => {
+                          recipients(false)
+                          if (body === '@') {
+                            setBody('')
+                          }
+                          showPicker(true)
+                        }}
+                      >
+                        选择 Agent · 可多选
+                      </button>
+                    )}
+                    <small>群内提醒对全群可见。派单以发送前的可见范围为准，截图仅私发。</small>
+                  </div>
+                )}
+                {picker && board && (
+                  <ForumPicker
+                    key={board.room}
+                    state={
+                      forward
+                        ? {
+                            ...board,
+                            agents: board.agents.filter((a) => keyOf(a) !== forward.from),
+                          }
+                        : board
+                    }
+                    selection={forward ? [] : targets}
+                    label={memberName}
+                    close={() => {
+                      showPicker(false)
+                      setForward(undefined)
+                    }}
+                    manage={() => {
+                      showPicker(false)
+                      openAgentManager('agents', board.room)
+                    }}
+                    edit={(cmd) => applyForum(activeRuntime.current!, cmd)}
+                    apply={(keys) => {
+                      pickAgents(keys, forward?.text)
+                    }}
+                  />
+                )}
                 {follow && (
                   <div className="follow-context">
                     <span>
@@ -2234,7 +2955,79 @@ function App({
                       回到最新 ↓
                     </button>
                   )}
-                  {room && (
+                  {room &&
+                    !currentRoom?.personal &&
+                    !asking &&
+                    !privateName &&
+                    !follow &&
+                    !image &&
+                    !body.includes('@') &&
+                    room.members.some((m) => m.online && !m.me) && (
+                      <select
+                        aria-label="群提醒"
+                        value=""
+                        className="group-remind"
+                        onChange={(e) => {
+                          const who = e.currentTarget.value
+                          if (!who || /[@＠\[\]]/.test(who)) {
+                            return
+                          }
+                          setBody((old) => remind(old, who))
+                          composer.current?.focus()
+                        }}
+                      >
+                        <option value="">群提醒</option>
+                        {room.members
+                          .filter((m) => m.online && !m.me)
+                          .map((m) => (
+                            <option key={m.device} value={m.name}>
+                              {m.name}
+                            </option>
+                          ))}
+                      </select>
+                    )}
+                  {board && (
+                    <>
+                      <button
+                        type="button"
+                        aria-label="问 Agent"
+                        title="在本群选择或添加项目 Agent"
+                        disabled={!!follow || loadingImage || publishing || !!image}
+                        className={asking ? 'forum-selected' : ''}
+                        onClick={() => {
+                          setForward(undefined)
+                          showPicker(true)
+                        }}
+                      >
+                        {asking && chosen.length === 1 && targets.length === 1 ? (
+                          <AgentAvatar
+                            name={chosen[0].name}
+                            portrait={chosen[0].avatar}
+                            className="chosen-agent"
+                          />
+                        ) : (
+                          <Robot size={18} weight="duotone" />
+                        )}
+                        {asking
+                          ? chosen.length === targets.length
+                            ? chosen.map((a) => '@' + a.name).join(' ')
+                            : '重新选择 Agent'
+                          : '问 Agent'}
+                      </button>
+                      {asking && (
+                        <button
+                          aria-label="退出公开提问"
+                          type="button"
+                          disabled={publishing}
+                          onClick={clearSelection}
+                        >
+                          <X size={15} />
+                          退出
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {room && !asking && (
                     <>
                       <button
                         type="button"
@@ -2247,48 +3040,67 @@ function App({
                         <ImageSquare size={20} />
                         {loadingImage ? '正在处理…' : null}
                       </button>
-                      <button
-                        type="button"
-                        title="选择私信成员"
-                        aria-label="选择私信成员"
-                        disabled={!!follow}
-                        onClick={() => togglePanel('members')}
-                      >
-                        <At size={19} />
-                      </button>
+                      {!currentRoom?.personal && (
+                        <button
+                          type="button"
+                          title="选择私信成员"
+                          aria-label="选择私信成员"
+                          disabled={!!follow}
+                          onClick={() => recipients(!recipientMenu)}
+                        >
+                          <At size={19} />
+                        </button>
+                      )}
                     </>
                   )}
                   <span
                     className={'audience' + (publicTask ? ' public-task' : '')}
                     aria-live="polite"
                   >
-                    {publicTask || (room && !privateName) ? (
+                    {asking ? (
+                      <UsersThree size={16} />
+                    ) : !currentRoom?.personal && (publicTask || (room && !privateName)) ? (
                       <UsersThree size={16} />
                     ) : (
                       <LockKey size={15} />
                     )}
-                    {publicTask
-                      ? '群内公开任务正文 · @' + privateName + ' 负责'
-                      : room
-                        ? privateName
-                          ? '仅发给 @' +
-                            privateName.slice(0, 16) +
-                            (group.current?.target(privateName, true)?.reachable === false
-                              ? ' · 连通后发送'
-                              : '')
-                          : '发给群成员'
-                        : '仅发给对方'}
-                    {canAssign && work.directMode === 'auto' && (
+                    {asking
+                      ? canAsk
+                        ? board?.personal
+                          ? '个人群 · 仅所选 Agent 执行'
+                          : '问答全群可见 · 仅所选 Agent 执行'
+                        : '目标或权限已变化，请重新选择'
+                      : currentRoom?.personal
+                        ? currentRoom.mode === 'off'
+                          ? '暂停执行'
+                          : currentRoom.mode === 'local'
+                            ? '本机 · 本地模式'
+                            : '本机 · 只读分析'
+                        : publicTask
+                          ? '群内公开任务正文 · @' + privateName + ' 负责'
+                          : room
+                            ? privateName
+                              ? '仅发给 @' +
+                                privateName.slice(0, 16) +
+                                (group.current?.target(privateName, true)?.reachable === false
+                                  ? ' · 连通后发送'
+                                  : '')
+                              : '发给群成员'
+                            : '仅发给对方'}
+                    {!asking && canAssign && work.directMode === 'auto' && (
                       <button
                         type="button"
                         className="visibility-choice"
-                        onClick={() => setOnlyPrivate(!onlyPrivate)}
+                        onClick={() => {
+                          assign(undefined)
+                          setOnlyPrivate(!onlyPrivate)
+                        }}
                       >
                         {onlyPrivate ? '改为公开派单' : '改为仅私发'}
                       </button>
                     )}
                   </span>
-                  {room && (
+                  {room && !asking && (
                     <>
                       <input
                         type="file"
@@ -2322,40 +3134,80 @@ function App({
                     ref={composer}
                     onPaste={(e) => {
                       const file = e.clipboardData.files[0]
-                      if (!loadingImage && room && file?.type.startsWith('image/')) {
+                      if (!asking && !loadingImage && room && file?.type.startsWith('image/')) {
                         e.preventDefault()
                         void attach(file)
                       }
                     }}
-                    maxLength={room ? 65536 : 2400}
-                    value={body}
-                    onChange={(e) => setBody(e.target.value)}
+                    maxLength={asking ? 2400 : room ? 65536 : 2400}
+                    readOnly={publishing}
+                    value={asking ? question : body}
+                    onChange={(e) => {
+                      const value = e.target.value
+                      if (asking) {
+                        writeDraft(value)
+                      } else {
+                        if (!value && !follow) {
+                          assign(undefined)
+                        }
+                        setBody(value)
+                        recipients(value === '@' && !follow)
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.nativeEvent.isComposing && !e.shiftKey) {
                         e.preventDefault()
+                        recipients(false)
                         post()
                       }
                     }}
                     placeholder={
-                      follow
-                        ? supplement
-                          ? '填写对方需要的信息…'
-                          : '围绕这条回复继续提问…'
-                        : room
-                          ? work.directMode === 'auto'
-                            ? '输入群消息，@昵称 可公开派单或私聊…'
-                            : '输入消息，或用 @昵称 加空格私信同事…'
-                          : '输入消息，按回车发送…'
+                      asking
+                        ? board?.personal
+                          ? '向所选项目提问…'
+                          : '向选中的 Agent 公开提问…'
+                        : currentRoom?.personal
+                          ? currentRoom.mode === 'off'
+                            ? '已暂停执行，请在群设置中切换模式'
+                            : '向本机 Agent 提问…'
+                          : follow
+                            ? supplement
+                              ? '填写对方需要的信息…'
+                              : '围绕这条回复继续提问…'
+                            : room
+                              ? work.directMode === 'auto'
+                                ? '输入群消息，@昵称 可公开派单或私聊…'
+                                : '输入消息，或用 @昵称 加空格私信同事…'
+                              : '输入消息，按回车发送…'
                     }
                   />
                   <button
                     id="post"
                     className="primary"
-                    title={publicTask ? '任务正文对全群可见，回复仍为私信' : '发送'}
-                    disabled={!body.trim() || loadingImage}
+                    title={
+                      asking
+                        ? '问题和答复全群可见'
+                        : publicTask
+                          ? '任务正文对全群可见，回复仍为私信'
+                          : '发送'
+                    }
+                    disabled={
+                      asking
+                        ? publishing || !question.trim() || !canAsk
+                        : !!assignmentError ||
+                          !body.trim() ||
+                          loadingImage ||
+                          (currentRoom?.personal && currentRoom.mode === 'off')
+                    }
                     onClick={() => post()}
                   >
-                    {publicTask ? '公开派单' : '发送'}
+                    {asking
+                      ? board?.personal
+                        ? '提问'
+                        : '公开提问'
+                      : publicTask
+                        ? '公开派单'
+                        : '发送'}
                   </button>
                 </div>
               </div>
@@ -2363,9 +3215,64 @@ function App({
           </div>
         )}
       </main>
-      {active && room && panel && (
+      {!agentTab && work.center(currentRoom?.title, () => (currentRoom ? showChat() : enter()))}
+      <AgentManager
+        visit={(id) => {
+          const g = saved.find((row) => row.id === id)
+          if (g) {
+            enter(g)
+          }
+        }}
+        onTabChange={changeAgentTab}
+        onPendingChange={setApprovalCount}
+        devices={<div ref={setDeviceTarget} />}
+        phonePairing={
+          pairingAvailable ? <div className="workspace-pair" ref={setPhoneButtonTarget} /> : null
+        }
+      />
+      {pairingAvailable && (
+        <PhonePairing
+          windows={windows}
+          initiallyOpen={openPhone}
+          deviceTarget={deviceTarget}
+          buttonTarget={phoneButtonTarget}
+          pendingChanged={setPairCount}
+        />
+      )}
+      {chatShown && active && room && panel && (
         <GroupPanel
-          key={panel}
+          key={panel + room.roomId}
+          agentCount={board?.agents.length}
+          separate={() => {
+            setPanel(null)
+            enter(undefined, 'create')
+          }}
+          agents={
+            board &&
+            currentRoom &&
+            typeof desktop.projects === 'function' && (
+              <GroupAgents
+                room={currentRoom}
+                board={board}
+                picks={joinPicks}
+                setPicks={pickMembers}
+                label={memberName}
+                ask={(key) => {
+                  if (follow || publishing || loadingImage || image || privateName) {
+                    flash('请先完成当前私信或任务')
+                    return
+                  }
+                  setPanel(null)
+                  pickAgents([key])
+                }}
+                edit={(cmd) => applyForum(activeRuntime.current!, cmd)}
+                manage={(id) => {
+                  setPanel(null)
+                  openAgentManager('agents', board.room, id)
+                }}
+              />
+            )
+          }
           tab={panel}
           room={room}
           card={currentRoom}
@@ -2376,13 +3283,33 @@ function App({
           archiveStatus={archiveStatus}
           close={() => setPanel(null)}
           toggleAuto={toggleAuto}
+          setMode={async (mode) => {
+            const current = group.current
+            if (!current || !currentRoom?.owner || busy) {
+              return
+            }
+            setBusy(true)
+            try {
+              await current.changeMode(mode)
+              flash('群权限已保存')
+            } catch {
+              flash('群权限保存失败，请重新连接原群后重试')
+            } finally {
+              setBusy(false)
+            }
+          }}
           edit={editProfile}
           invite={() => void group.current?.invite()}
+          tools={() => openAgentManager('groups', currentRoom?.id)}
           automatic={() => openAutomatic()}
           choose={() => void chooseWorkdir(true)}
           leave={() => dialog('end')}
           flash={flash}
           mention={(m) => {
+            if (asking) {
+              flash('请先退出公开提问，再选择私信收件人')
+              return
+            }
             if (follow) {
               flash('请先取消当前补充或追问，再切换收件人')
               return
@@ -2390,6 +3317,8 @@ function App({
             if (!m.reachable) {
               flash('当前未连通，私信将保存在本机，连通后自动发送')
             }
+            assign(undefined)
+            setOnlyPrivate(true)
             setBody((old) => '@' + m.name + ' ' + old.replace(/^@\S+\s*/, ''))
             setPanel(null)
             composer.current?.focus()
@@ -2416,13 +3345,21 @@ function App({
               <h2>
                 {
                   {
-                    group: pin || joinOnly ? '加入群聊' : '创建或加入群聊',
+                    group: choosingGroup
+                      ? '群聊'
+                      : groupStep === 'create'
+                        ? '创建群聊'
+                        : '加入群聊',
                     rename: currentRoom?.owner ? '修改群资料' : '修改群昵称',
-                    automatic: '自动执行',
+                    automatic: '本机执行环境',
                     net: '设置',
                     answer: '回复这条消息',
                     forget: '忘记此群的本机身份？',
-                    end: room ? '暂离协作群？' : '断开连接？',
+                    end: room
+                      ? currentRoom?.personal
+                        ? '暂离个人群？'
+                        : '暂离协作群？'
+                      : '断开连接？',
                   }[modal]
                 }
               </h2>
@@ -2431,9 +3368,9 @@ function App({
               </button>
             </div>
             {modal === 'automatic' && room && currentRoom && (
-              <>
+              <div className="modal-body">
                 <div className="row grant-directory">
-                  <b>{windows || dshDevices.length ? '本机工作目录' : 'Codex 工作目录'}</b>
+                  <b>{windows || harness ? '本机工作目录' : 'Codex 工作目录'}</b>
                   <button
                     type="button"
                     className="text"
@@ -2446,12 +3383,30 @@ function App({
                 <code className="path">{workdir}</code>
                 {workdir !== savedWorkdir && (
                   <p className="workdir-note">
-                    {localDevices.length
-                      ? '保存后，本群的本机任务将改用此目录。'
-                      : '仅保存目录，不启用本机执行。'}
+                    {currentRoom.personal
+                      ? '个人群的本地模式将使用此目录。'
+                      : '此目录用于本机手动处理。只读分析仍使用群默认目录。'}
                   </p>
                 )}
-                {windows && (
+                {currentRoom.personal && (
+                  <label>
+                    本地模式使用
+                    <select
+                      id="personal-engine"
+                      value={harness ? 'dsh' : 'codex'}
+                      onChange={(e) => setHarness(e.target.value === 'dsh')}
+                    >
+                      <option value="codex">Codex</option>
+                      <option value="dsh">DeepSeek Harness</option>
+                    </select>
+                  </label>
+                )}
+                {currentRoom.personal && harness && !windows && (
+                  <p className="workdir-note">
+                    请先在 DeepSeek Harness 中打开项目，再点「选择目录」选中同一工作目录。
+                  </p>
+                )}
+                {currentRoom.personal && harness && windows && (
                   <DshPicker
                     key={currentRoom.id}
                     room={currentRoom.id}
@@ -2463,137 +3418,10 @@ function App({
                     }}
                   />
                 )}
-                {harnessOnly ? (
-                  <div className="dsh-grant">
-                    <b>仅使用 DeepSeek Harness</b>
-                    <p>未检测到 Codex。请在上方选择 Harness 工作区，勾选允许自动处理私信的成员。</p>
-                    {currentRoom.allowed.some((id) => !currentRoom.local?.dsh?.includes(id)) && (
-                      <p>保存后仅保留勾选的成员，取消原有 Codex 授权。</p>
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    {paused && (
-                      <p className="warn">
-                        {windows
-                          ? 'Codex 已暂停。只用 DeepSeek 时，请关闭全员授权，按人选择 DeepSeek Harness。'
-                          : '已暂停，请在「设置」中打开「开启协作」。'}
-                      </p>
-                    )}
-                    <label className="auto-room all-members">
-                      <span>
-                        全员自动执行<small>新成员加入后默认使用只读分析</small>
-                      </span>
-                      <input
-                        id="auto-read"
-                        type="checkbox"
-                        checked={autoRead}
-                        disabled={busy}
-                        onChange={(e) => {
-                          setAutoRead(e.target.checked)
-                          if (!e.target.checked) {
-                            setSelectedDevices([])
-                            setLocalModes(new Map())
-                            setGrantFailure(undefined)
-                          }
-                        }}
-                      />
-                    </label>
-                    <p className="grant-scope">
-                      仅处理已授权成员的新私信，结果私发给对方。关闭全员授权后可按人勾选。
-                    </p>
-                  </>
-                )}
-                <div className="trust-list">
-                  {room.members
-                    .filter((m) => !m.me)
-                    .map((m) => (
-                      <div className="permission-row" key={m.device}>
-                        <label>
-                          <input
-                            type="checkbox"
-                            data-trust={m.name}
-                            disabled={busy}
-                            checked={trusted.includes(m.device)}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setSelectedDevices([...trusted, m.device])
-                                if (harnessOnly) {
-                                  changeMode(m.device, 'dsh')
-                                }
-                              } else {
-                                setAutoRead(false)
-                                setSelectedDevices(trusted.filter((d) => d !== m.device))
-                                changeMode(m.device, 'read')
-                              }
-                            }}
-                          />
-                          <b>
-                            <PresenceDot online={m.online} />@{m.name}
-                          </b>
-                          <code>{m.device}</code>
-                        </label>
-                        {harnessOnly ? (
-                          <small>DeepSeek Harness</small>
-                        ) : (
-                          <select
-                            aria-label={'@' + m.name + ' 的执行方式'}
-                            data-mode={m.name}
-                            disabled={busy || !trusted.includes(m.device)}
-                            value={localModes.get(m.device) ?? 'read'}
-                            onChange={(e) => changeMode(m.device, e.target.value)}
-                          >
-                            <option value="read">只读分析</option>
-                            <option value="local">本机 Codex</option>
-                            {(windows ||
-                              preferred !== undefined ||
-                              localModes.get(m.device) === 'dsh') && (
-                              <option value="dsh" disabled={!windows && preferred === undefined}>
-                                DeepSeek Harness
-                              </option>
-                            )}
-                          </select>
-                        )}
-                      </div>
-                    ))}
-                </div>
-                {localDevices.length > dshDevices.length && (
-                  <p role="status">沿用本机 Codex 权限。完全访问时可联网、执行命令和修改文件。</p>
-                )}
-                {dshDevices.length > 0 && (
-                  <div className="dsh-grant" role="status">
-                    <b>请先在 DeepSeek Harness 桌面端打开上方工作目录。</b>
-                    <p>
-                      每条 4,000 字以内的新文字私信会创建独立会话，写入操作需在本机确认。
-                      补充和追问会带上这一串问答的节选。截图和超长私信由你手动处理。
-                    </p>
-                    {windows ? (
-                      <p>仅把最终答复私发给原发送人，不附带历史会话。</p>
-                    ) : (
-                      <p>如果已向手机共享这个工作区，手机也能查看这些会话。</p>
-                    )}
-                  </div>
-                )}
-                {items.some((m) => m.automation === 'checking' || m.automation === 'running') && (
-                  <p className="warn" role="alert">
-                    保存将停止当前自动任务和排队任务。
-                  </p>
-                )}
-                {!harnessOnly && room.members.length > 1 && (
-                  <details className="grant-info">
-                    <summary>权限与隐私</summary>
-                    <p>
-                      只读分析仅查看项目片段，不能执行命令。本机 Codex
-                      会在工作目录中创建或继续会话并保留记录。补充和追问会引用同一问题的历史问答。
-                    </p>
-                    <p>
-                      {dshDevices.length
-                        ? 'DeepSeek Harness 会接收文字私信。Codex 还可能接收截图。'
-                        : '模型会接收私信和截图，'}
-                      调用模型可能消耗额度。答复可能包含代码和路径。
-                    </p>
-                  </details>
-                )}
+                <p className="grant-scope">
+                  只读分析仅使用群默认目录中的相关项目片段和本机选定的只读 MCP
+                  工具。提问和截图可能发送给模型并消耗额度。
+                </p>
                 {grantFailure && (
                   <p className="warn" role="alert">
                     {grantErrors[grantFailure]}
@@ -2625,7 +3453,7 @@ function App({
                     )}
                   </div>
                 )}
-              </>
+              </div>
             )}
             {modal === 'forget' && forget && (
               <p>
@@ -2636,7 +3464,7 @@ function App({
               </p>
             )}
             {modal === 'rename' && currentRoom && (
-              <>
+              <div className="modal-body">
                 <label>
                   我的群昵称
                   <input
@@ -2660,50 +3488,119 @@ function App({
                     />
                   </label>
                 )}
-              </>
+              </div>
             )}
-            {modal === 'group' && (
-              <>
+            {choosingGroup && (
+              <div className="group-menu">
+                <button type="button" onClick={() => setGroupStep('create')}>
+                  <Plus size={18} /> 创建群聊 <CaretRight size={16} />
+                </button>
+                <button type="button" onClick={() => setGroupStep('join')}>
+                  <UserPlus size={18} /> 加入群聊 <CaretRight size={16} />
+                </button>
+              </div>
+            )}
+            {modal === 'group' && askForPin && (
+              <div className="modal-body">
                 <label>
-                  我的昵称
+                  群验证码
+                  <input
+                    id="group-pin"
+                    value={pin}
+                    placeholder="输入群主分享的 8 位验证码"
+                    inputMode="numeric"
+                    autoFocus
+                    autoComplete="off"
+                    maxLength={32}
+                    readOnly={groupStep === 'verify'}
+                    onChange={(e) => {
+                      const next = e.target.value.normalize('NFKC').replace(/[-\s]/g, '')
+                      setPin(next)
+                      setNote(/^\d{0,8}$/.test(next) ? '' : '群码需要 8 位数字')
+                      setLoginForInvite(false)
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+            {modal === 'group' && (groupStep === 'name' || groupStep === 'create') && (
+              <div className="modal-body">
+                {groupStep === 'name' && (
+                  <div className="invite-ok">
+                    <span role="status">
+                      <ShieldCheck size={17} />
+                      群码验证通过
+                    </span>
+                    <button
+                      className="text"
+                      type="button"
+                      onClick={() => {
+                        setPin('')
+                        setNote('')
+                        setGroupStep('join')
+                      }}
+                    >
+                      更换验证码
+                    </button>
+                  </div>
+                )}
+                <label>
+                  {groupStep === 'name' ? '我在群里的昵称' : '我的昵称'}
                   <input
                     id="group-alias"
                     autoFocus
                     maxLength={16}
                     value={alias}
                     placeholder="同事用 @昵称 给你发私信"
-                    onChange={(e) => setAlias(e.target.value)}
+                    onChange={(e) => {
+                      setAlias(e.target.value)
+                      setNote('')
+                    }}
                   />
                 </label>
-                <label>
-                  {joinOnly ? '群验证码' : '群验证码（新建群留空）'}
-                  <input
-                    id="group-pin"
-                    inputMode="numeric"
-                    placeholder="输入群主分享的 8 位码"
-                    value={pin}
-                    onChange={(e) =>
-                      setPin(e.target.value.normalize('NFKC').replace(/\D/g, '').slice(0, 8))
-                    }
-                  />
-                </label>
-                {!pin && !joinOnly && (
-                  <label>
-                    群聊名称
-                    <input
-                      id="group-title"
-                      maxLength={32}
-                      value={title}
-                      placeholder="协作群"
-                      onChange={(e) => setTitle(e.target.value)}
-                    />
-                  </label>
+                {groupStep === 'create' && (
+                  <>
+                    <label>
+                      群类型
+                      <select
+                        id="group-kind"
+                        value={personal ? 'personal' : 'team'}
+                        onChange={(e) => {
+                          pickMembers([])
+                          setPersonal(e.target.value === 'personal')
+                        }}
+                      >
+                        <option value="team">协作群</option>
+                        <option value="personal">个人群 · 仅限本机</option>
+                      </select>
+                    </label>
+                    <label>
+                      群聊名称
+                      <input
+                        id="group-title"
+                        maxLength={32}
+                        value={title}
+                        placeholder={personal ? '个人群' : '协作群'}
+                        onChange={(e) => setTitle(e.target.value)}
+                      />
+                    </label>
+                    {typeof desktop.projects === 'function' && (
+                      <GroupAgents personal={personal} picks={joinPicks} setPicks={pickMembers} />
+                    )}
+                  </>
                 )}
-                <p>最多 8 人。默认自动加入，并对群成员的私信开启只读分析，可在群设置中关闭。</p>
-              </>
+                <p>
+                  {groupStep === 'name'
+                    ? '群主同意后即可加入。'
+                    : personal
+                      ? '默认本地模式，只在此设备发起任务，不能邀请成员。'
+                      : '最多 8 人。默认只读分析，群主可统一暂停执行。'}
+                  下次启动会自动进群。
+                </p>
+              </div>
             )}
             {modal === 'net' && (
-              <div className="net-body">
+              <div className="modal-body net-body">
                 <button
                   type="button"
                   className="text"
@@ -2711,6 +3608,19 @@ function App({
                 >
                   Agents CoWork · AGPL-3.0 · 查看源代码
                 </button>
+                <label className="interface-language">
+                  界面语言
+                  <select
+                    value={language}
+                    aria-label="Language"
+                    onChange={(e) => chooseLanguage(e.target.value as Language)}
+                  >
+                    <option value="system">跟随系统</option>
+                    <option value="zh-Hans">{'简体中文' as string}</option>
+                    <option value="zh-Hant">{'繁體中文' as string}</option>
+                    <option value="en">English</option>
+                  </select>
+                </label>
                 <ServiceSettings
                   account={account}
                   selected={!!edit.official}
@@ -2719,60 +3629,12 @@ function App({
                   choose={(next) => void chooseService(next)}
                 />
                 {updates.settings}
-                <AgentSettings />
                 <div className="settings-options">
-                  {!proxy && <p>正在读取本机代理…</p>}
-                  {proxy && (
-                    <div className="codex-proxy">
-                      <SettingSwitch
-                        label="Codex 代理"
-                        checked={proxy.enabled}
-                        disabled={busy}
-                        change={(enabled) => {
-                          setProxy({ ...proxy, enabled, choice: toggleProxy(proxy, enabled) })
-                        }}
-                      />
-                      <input
-                        id="codex-proxy-address"
-                        aria-label="Codex 代理地址"
-                        placeholder="本机端口或代理地址，如 7897"
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={!proxy.enabled || busy}
-                        maxLength={512}
-                        value={proxy.address}
-                        onChange={(event) => {
-                          const address = event.target.value
-                          setProxy({
-                            enabled: true,
-                            address,
-                            source: 'manual',
-                            choice: { mode: 'manual', address },
-                          })
-                        }}
-                      />
-                      <div className="proxy-source">
-                        <span>{proxySources[proxy.source]}</span>
-                        <button
-                          type="button"
-                          className="text"
-                          disabled={busy}
-                          onClick={() => {
-                            setNote('')
-                            setProxy(undefined)
-                            setProxyRefresh((value) => value + 1)
-                          }}
-                        >
-                          重新自动检测
-                        </button>
-                      </div>
-                      <small>保存后，手机和桌面的新 Codex 任务会使用此设置。</small>
-                    </div>
-                  )}
                   {registration &&
                     (registration.mode === 'conflict' ? (
                       <p className="warn">
-                        Codex 配置冲突，已保留原文件。请检查 tandem_dispatch 后重新打开设置。
+                        Codex 配置冲突，已保留原文件。请检查 cowork 和旧版 tandem_dispatch
+                        后重新打开设置。
                         <code className="path">{registration.path}</code>
                       </p>
                     ) : (
@@ -2783,11 +3645,12 @@ function App({
                           checked={autoDispatch}
                           change={setAutoDispatch}
                         />
+                        <p>关闭后，本机 Codex 将暂停处理群内请求。群主设置的群权限保持不变。</p>
                         {registration.mode === 'on' && !autoDispatch && (
-                          <p>保存后将停用本机 MCP，暂停自动执行并保留已有授权。</p>
+                          <p>保存后将停用本机 MCP 和 Codex 群内自动处理。</p>
                         )}
                         {registration.mode !== 'on' && (
-                          <p>本机 MCP 未启用。打开并保存可重新启用，恢复已有授权。</p>
+                          <p>本机 MCP 未启用。打开并保存可重新启用，恢复旧群已有授权。</p>
                         )}
                       </>
                     ))}
@@ -2800,7 +3663,7 @@ function App({
                         change={(login) => setRuntime({ ...runtime, login })}
                       />
                       <SettingSwitch
-                        label="收到新任务或回复时提醒我"
+                        label="收到群消息、私信、任务或回复时提醒我"
                         checked={runtime.alerts}
                         change={(alerts) => setRuntime({ ...runtime, alerts })}
                       />
@@ -2812,32 +3675,6 @@ function App({
                     </>
                   )}
                 </div>
-                {room?.ready && room.members.some((m) => !m.me) && (
-                  <>
-                    <div className="peer-routes">
-                      {room.members
-                        .filter((m) => !m.me)
-                        .map((m) => (
-                          <div key={m.device}>
-                            <b>
-                              <PresenceDot online={m.online} />@{m.name}
-                            </b>
-                            <span className={m.online && !m.reachable ? 'pending-count' : ''}>
-                              {!m.online
-                                ? '离线'
-                                : m.reachable
-                                  ? room.connections[m.device]
-                                  : '自动重试中 · ' +
-                                    (room.connections[m.device] || '正在建立数据通道')}
-                            </span>
-                          </div>
-                        ))}
-                    </div>
-                    {pendingPeers.length > 0 && (
-                      <p>保存时会重试未连通的成员，保留当前聊天和已连通的通道。</p>
-                    )}
-                  </>
-                )}
                 {!edit.official && (selfHostedWarning || relayNote) && (
                   <p className="warn" role="status">
                     {selfHostedWarning || relayNote}
@@ -2865,14 +3702,11 @@ function App({
                             }
                             <input
                               autoComplete="off"
-                              disabled={
-                                (serviceLocked && k === 'broker') || (credential && builtIn)
-                              }
+                              disabled={serviceLocked && k === 'broker'}
                               type={k === 'password' ? 'password' : 'text'}
-                              value={displayNet[k]}
+                              value={edit[k]}
                               onChange={(e) => {
                                 if (k === 'turn') {
-                                  setCustomRelay(false)
                                   setEdit({
                                     ...edit,
                                     turn: e.target.value,
@@ -2900,22 +3734,14 @@ function App({
                   <p>
                     {edit.official
                       ? '默认优先直连，受限时自动使用官方中继。仅中继模式不可用时会停止连接。'
-                      : builtIn
-                        ? '已内置团队中继。默认优先直连，连接受限时自动中继。'
-                        : '自定义中继需填写账号和密码。未指定传输方式时同时尝试 UDP 和 TCP。'}
+                      : '自定义中继需填写账号和密码。未指定传输方式时同时尝试 UDP 和 TCP。'}
                   </p>
                   {!edit.official && (
                     <div className="relay-actions">
-                      {builtIn && (
-                        <button type="button" className="text" onClick={() => setCustomRelay(true)}>
-                          使用自定义账号
-                        </button>
-                      )}
                       <button
                         type="button"
                         className="text"
                         onClick={() => {
-                          setCustomRelay(false)
                           setEdit(serviceLocked ? { ...defaults, broker: config.broker } : defaults)
                         }}
                       >
@@ -2924,25 +3750,15 @@ function App({
                     </div>
                   )}
                 </details>
-                <button
-                  type="button"
-                  className="diagnose"
-                  disabled={probing || !!edit.official !== !!config.official}
-                  onClick={() => void diagnose()}
-                >
-                  {probing ? '正在检测…' : '一键诊断'}
-                </button>
-                {!!diagnosis.length && (
-                  <div className="diagnosis" role="status">
-                    {diagnosis.map((s, i) => (
-                      <div key={i}>{s}</div>
-                    ))}
-                  </div>
-                )}
+                <ConnectionDiagnosis
+                  net={edit}
+                  rooms={connected.current}
+                  disabled={!!edit.official !== !!config.official}
+                />
               </div>
             )}
             {modal === 'answer' && (
-              <>
+              <div className="modal-body">
                 <div className="answer-context">
                   <b>仅发给 @{target?.peerName}</b>
                   <span>{target?.text.slice(0, 120)}</span>
@@ -2960,7 +3776,7 @@ function App({
                     ask ? '还缺哪些必要信息？例如目标环境和日期范围。' : '核对内容后将结果发给对方…'
                   }
                 />
-              </>
+              </div>
             )}
             {modal === 'end' && (
               <p>
@@ -2973,65 +3789,52 @@ function App({
                 暂离本群会中断本群未完成的任务，其他群继续在线。已保存的私信和结果在重新入群后继续投递。
               </p>
             )}
-            {note && <p className="warn">{note}</p>}
-            <div className="actions">
-              <button type="button" onClick={() => dialog('')}>
-                取消
-              </button>
-              <button
-                id="confirm"
-                className="primary"
-                disabled={
-                  busy ||
-                  (modal === 'net' && proxyRefresh > 0 && !proxy) ||
-                  (modal === 'answer' &&
-                    (!report.trim() ||
-                      (ask && report.trim().length > 2400 - clarificationPrefix.length)))
-                }
-                type="submit"
-              >
-                {
+            {note && (
+              <p className="warn" role="alert">
+                {note} {modal === 'group' && loginForInvite && retryLogin}
+              </p>
+            )}
+            {!choosingGroup && (
+              <div className="actions">
+                <button type="button" onClick={() => dialog('')}>
+                  取消
+                </button>
+                <button
+                  id="confirm"
+                  className="primary"
+                  disabled={
+                    busy ||
+                    (modal === 'group' &&
+                      (groupStep === 'verify' || (askForPin ? !codeComplete : !alias.trim()))) ||
+                    (modal === 'answer' &&
+                      (!report.trim() ||
+                        (ask && report.trim().length > 2400 - clarificationPrefix.length)))
+                  }
+                  type="submit"
+                >
                   {
-                    group: pin || joinOnly ? '加入群聊' : '创建群聊',
-                    rename: '保存',
-                    switch: '继续',
-                    automatic:
-                      workdir !== savedWorkdir
-                        ? '保存目录和授权设置'
-                        : autoRead || trusted.length
-                          ? '保存授权'
-                          : currentRoom?.autoRead || currentRoom?.allowed.length
-                            ? '关闭自动执行'
-                            : '保存',
-                    net: room?.ready && pendingPeers.length ? '保存并重试' : '保存设置',
-                    answer: ask ? '发送提问' : '发送回复',
-                    end: room ? '暂离' : '断开',
-                    forget: '忘记本机身份',
-                  }[modal]
-                }
-              </button>
-            </div>
+                    {
+                      group:
+                        groupStep === 'create'
+                          ? '创建群聊'
+                          : groupStep === 'name'
+                            ? '申请加入'
+                            : groupStep === 'verify'
+                              ? '正在验证…'
+                              : '验证群码',
+                      rename: '保存',
+                      switch: '继续',
+                      automatic: '保存设置',
+                      net: room?.ready && pendingPeers.length ? '保存并重试' : '保存设置',
+                      answer: ask ? '发送提问' : '发送回复',
+                      end: room ? '暂离' : '断开',
+                      forget: '忘记本机身份',
+                    }[modal]
+                  }
+                </button>
+              </div>
+            )}
           </form>
-        </div>
-      )}
-      {arrival && arrival.room === room?.roomId && (
-        <div className="arrival" role="status">
-          <button
-            type="button"
-            onClick={() => {
-              jumpToMessage(arrival.key)
-              setArrival(undefined)
-            }}
-          >
-            <Bell size={18} />
-            <span>
-              {arrival.title} · @{arrival.from}
-            </span>
-            <b>查看</b>
-          </button>
-          <button type="button" aria-label="关闭提醒" onClick={() => setArrival(undefined)}>
-            <X size={15} />
-          </button>
         </div>
       )}
       {notice && (
@@ -3042,8 +3845,20 @@ function App({
     </div>
   )
 }
+const startup = document.getElementById('startup')
+if (startup) {
+  startup.querySelector('p')!.textContent = uiText('正在启动') + '…'
+  startup.querySelector('button')!.textContent = uiText('重新加载')
+}
 function reportLaunchFailure() {
-  document.getElementById('app')!.textContent = '无法加载群聊界面，请重新打开应用。'
+  const root = document.getElementById('app')!
+  if (startup) {
+    root.replaceChildren()
+    startup.querySelector('p')!.textContent = uiText('无法加载群聊界面，请重新加载。')
+    startup.querySelector('button')!.disabled = false
+  } else {
+    root.textContent = '无法加载群聊界面，请重新打开应用。'
+  }
   void desktop.launchFailed().catch(() => {})
 }
 desktop

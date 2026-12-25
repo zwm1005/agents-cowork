@@ -5,7 +5,10 @@ import type { DshCatalog } from './mobile/dsh-catalog'
 import { visible } from './pwa/visible'
 import { chatInstructions, clarificationPrefix } from './conversation'
 
-type Resolver = () => Promise<(Runtime & { catalog: Pick<DshCatalog, 'list'> }) | undefined>
+type Resolver = () => Promise<
+  | (Runtime & { catalog: Pick<DshCatalog, 'list'> & Partial<Pick<DshCatalog, 'accountOwner'>> })
+  | undefined
+>
 type Approve = (
   device: string,
   root: string,

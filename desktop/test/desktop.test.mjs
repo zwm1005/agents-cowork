@@ -1,3 +1,5 @@
+import { localRelay } from './local-relay.mjs'
+import { checkButton, checkDialogButton, dragRegion } from './dialog-controls.mjs'
 import { escaped } from './request-sample.mjs'
 import { test } from 'node:test'
 import { randomBytes } from 'node:crypto'
@@ -41,13 +43,28 @@ async function launch(t, side, original = '', optOut = false, workURL = '') {
       require(${JSON.stringify(resolve('build/main.cjs'))})`
     )
   }
+  const reopen = side === 'repeatedStartup'
+  if (reopen) {
+    // 在应用自己的 ready 处理器之前模拟重复启动，不依赖真实钥匙串或机器速度。
+    writeFileSync(
+      fixture,
+      `
+      const {app,BrowserWindow}=require('electron')
+      app.whenReady().then(()=>{
+        app.emit('second-instance',{},['app'],process.cwd(),{})
+        app.emit('second-instance',{},['app'],process.cwd(),{})
+        global.windowsBeforeSetup=BrowserWindow.getAllWindows().length
+      })
+      require(${JSON.stringify(resolve('build/main.cjs'))})`
+    )
+  }
   const app = await _electron.launch({
-    args: [resolve('.')],
-    ...(workURL ? { args: [fixture] } : {}),
+    args: [workURL || reopen ? fixture : resolve('.')],
     env: {
       ...process.env,
       DESK_TEST_HOME: home,
       DESK_TEST_VAULT: vaultKey,
+      ...(side === 'pausedPersonal' ? { COWORK_AGENT_WRITES: '0' } : {}),
       ...(side === 'trayTest' ? { DESK_TEST_TRAY: '1' } : {}),
     },
     timeout: 18000,
@@ -133,18 +150,41 @@ async function openPanel(page, tab = 'members') {
   }
   await page.locator(tab === 'members' ? '.memberlist' : '.group-options').waitFor()
 }
+async function enterByName(page, name, code = '', fromSidebar = false) {
+  if (fromSidebar) {
+    await page.locator('.section button').click()
+    await page.locator('.group-menu').getByText('加入群聊').click()
+  } else {
+    await page.locator(code ? '#group-join' : '#group-open').click()
+  }
+  if (code) {
+    assert.equal(await page.locator('#group-alias').count(), 0)
+    await page.locator('#group-pin').fill(code)
+    await page.locator('#confirm').click()
+    await page.getByText('群码验证通过').waitFor()
+  }
+  await page.locator('#group-alias').fill(name)
+  await page.locator('#confirm').click()
+}
 async function inviteCode(page) {
   await openPanel(page)
   await page.locator('#invite-member').click()
   return page.locator('#group-code code').innerText()
 }
-async function disableAuto(page) {
+async function groupMode(page, mode) {
   await openPanel(page, 'settings')
-  await page.locator('#automatic').click()
-  await page.locator('#auto-read').uncheck()
-  await page.locator('#confirm').click()
-  await page.locator('.modal').waitFor({ state: 'detached' })
+  const field = page.locator('#room-mode')
+  if (await field.isEnabled()) {
+    await field.selectOption(mode)
+  }
+  await page.waitForFunction(
+    async (mode) => (await window.desk.roomList()).find((c) => c.selected)?.mode === mode,
+    mode
+  )
   await openPanel(page)
+}
+async function disableAuto(page) {
+  await groupMode(page, 'off')
 }
 async function connectDispatch(t, { home, page, original }) {
   const root = join(home, 'test-codex')
@@ -159,12 +199,12 @@ async function connectDispatch(t, { home, page, original }) {
   if (original) {
     assert.equal(readFileSync(join(root, files[0]), 'utf8'), original)
   }
-  const server = parse(updated).mcp_servers.tandem_dispatch
-  assert.equal(server.tools.tandem_assign.approval_mode, 'prompt')
-  assert.equal(server.tools.tandem_accept.approval_mode, 'prompt')
-  assert.equal(server.tools.tandem_classify.approval_mode, 'approve')
-  assert.equal(server.tools.tandem_progress.approval_mode, 'approve')
-  assert.equal(server.tools.tandem_complete.approval_mode, 'approve')
+  const server = parse(updated).mcp_servers.cowork
+  assert.equal(server.tools.cowork_assign.approval_mode, 'prompt')
+  assert.equal(server.tools.cowork_accept.approval_mode, 'prompt')
+  assert.equal(server.tools.cowork_classify.approval_mode, 'approve')
+  assert.equal(server.tools.cowork_progress.approval_mode, 'approve')
+  assert.equal(server.tools.cowork_complete.approval_mode, 'approve')
   assert.equal((await page.evaluate(() => window.desk.setDispatch(true))).mode, 'on')
   assert.equal(readFileSync(cfg, 'utf8'), updated)
   const client = new Client({ name: 'test-dispatch', version: '0.8' })
@@ -172,11 +212,14 @@ async function connectDispatch(t, { home, page, original }) {
     new StdioClientTransport({ command: server.command, args: server.args, env: server.env })
   )
   t.after(() => client.close())
-  assert(client.getInstructions().includes('tandem_classify'))
+  assert(client.getInstructions().includes('cowork_classify'))
   const tools = (await client.listTools()).tools
-  assert.equal(tools.find((t) => t.name === 'tandem_classify').annotations.openWorldHint, false)
+  const agents=await client.callTool({name:'cowork_agents',arguments:{}})
+  assert.equal(!!agents.isError,false)
+  assert.ok(Array.isArray(JSON.parse(agents.content[0].text).groups))
+  assert.equal(tools.find((t) => t.name === 'cowork_classify').annotations.openWorldHint, false)
   assert.deepEqual(tools.map((x) => x.name).sort(), [...server.enabled_tools].sort())
-  assert.equal(tools.find((x) => x.name === 'tandem_assign').annotations.readOnlyHint, false)
+  assert.equal(tools.find((x) => x.name === 'cowork_assign').annotations.readOnlyHint, false)
   const call = async (name, args = {}, fail = false) => {
     const result = await client.callTool({ name, arguments: args })
     assert.equal(!!result.isError, fail, JSON.stringify(result.content).slice(0, 250))
@@ -211,15 +254,13 @@ async function createPair(t, title, mockConfig = '', workURL = '') {
   for (const app of [a, b]) {
     app.page.setDefaultTimeout(23000)
     app.dispatch = await connectDispatch(t, app)
-    await app.page.locator('#group-open').click()
   }
+  await a.page.locator('#group-open').click()
   await a.page.locator('#group-title').fill(title)
   await a.page.locator('#group-alias').fill('阿文')
   await a.page.locator('#confirm').click()
   const pin = (await inviteCode(a.page)).replaceAll(' ', '')
-  await b.page.locator('#group-pin').fill(pin)
-  await b.page.locator('#group-alias').fill('小林')
-  await b.page.locator('#confirm').click()
+  await enterByName(b.page, '小林', pin)
   await a.page.getByText('允许入群').click()
   await a.page.locator('[data-peer="小林"][data-reachable="yes"]').waitFor()
   await openPanel(b.page)
@@ -231,6 +272,159 @@ async function createPair(t, title, mockConfig = '', workURL = '') {
   }
   return [a, b]
 }
+
+test(
+  '一键诊断 · 默认仅显示结论，展开详情、重新检测和修改配置时丢弃旧结果',
+  { timeout: 30000 },
+  async (t) => {
+    const { page, app } = await launch(t, 'diagnosis', '', true)
+    const win = await app.browserWindow(page)
+    await win.evaluate((window) => window.setContentSize(840, 630))
+    await page.evaluate(() => {
+      window.relayTest = 'pass'
+      window.RTCPeerConnection = class {
+        createDataChannel() {}
+        async createOffer() {}
+        async setLocalDescription() {
+          const finish = () =>
+            this.onicecandidate({
+              candidate: window.relayTest === 'fail' ? null : { type: 'relay' },
+            })
+          if (window.relayTest === 'wait') {
+            window.completeProbe = finish
+          } else {
+            finish()
+          }
+        }
+        close() {}
+      }
+    })
+    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    const modal = page.locator('.net-modal')
+    const panel = modal.locator('.diagnosis')
+    const status = panel.getByRole('status')
+    const shot = async (name) => {
+      if (process.env.DIAGNOSIS_SHOTS) {
+        await modal.screenshot({
+          path: join(process.env.DIAGNOSIS_SHOTS, name + '.png'),
+          scale: 'css',
+        })
+      }
+    }
+    await click('设置')
+    const config = modal.locator('.connection-fields')
+    await config.locator('summary').click()
+    await config.getByLabel('TURN 中继服务器').fill('turn:probe.invalid:3478')
+    await config.getByLabel('中继账号').fill('fixture')
+    await config.getByLabel('中继密码').fill('secret-fixture')
+    await config.locator('summary').click()
+    await click('一键诊断')
+    await status.getByText('基础连接正常').waitFor()
+    assert.equal(await panel.getAttribute('data-tone'), 'ok')
+    assert.doesNotMatch(await panel.innerText(), /群信令|TURN|MCP|待送达/)
+    await shot('正常')
+    await click('详情')
+    await panel.getByText(/已取得中继地址/).waitFor()
+    assert.match(await panel.innerText(), /待送达 0 条/)
+    assert.doesNotMatch(await panel.innerText(), /secret-fixture/)
+    await shot('详情')
+    await page.evaluate(() => {
+      window.relayTest = 'fail'
+    })
+    await click('重新检测')
+    await status.getByText('基础连接异常').waitFor()
+    assert.equal(await panel.getAttribute('data-tone'), 'error')
+    assert.equal(await panel.locator('.diagnosis-details').count(), 0)
+    await shot('异常')
+    await page.evaluate(() => {
+      window.relayTest = 'wait'
+    })
+    await click('重新检测')
+    await page.waitForFunction(() => !!window.completeProbe)
+    await config.locator('summary').click()
+    await config.getByLabel('TURN 中继服务器').fill('turn:another.invalid:3478')
+    await page.evaluate(() => window.completeProbe())
+    await click('一键诊断')
+    await status.getByText('暂无可检测的连接').waitFor()
+    assert.equal(await panel.getAttribute('data-tone'), 'idle')
+    await click('取消')
+    await click('设置')
+    await panel.getByRole('button', { name: '一键诊断' }).waitFor()
+    assert.equal(await panel.getAttribute('data-tone'), null)
+  }
+)
+
+test(
+  '全局诊断 · 同一成员在后台群走 P2P、当前群走 TURN，详情按群显示实际线路',
+  { timeout: 65000, skip: !existsSync('/opt/homebrew/bin/turnserver') },
+  async (t) => {
+    const owner = await launch(t, 'diagnose-owner', '', true)
+    const other = await launch(t, 'diagnose-other')
+    const a = owner.page
+    const b = other.page
+    for (const page of [a, b]) {
+      await page.evaluate(() => {
+        window.originalRTC = window.RTCPeerConnection
+      })
+    }
+    await localNetwork(owner, other)
+    const joinRoom = async (title, trigger, expected) => {
+      await a.locator(trigger).click()
+      if (trigger !== '#group-open') {
+        await a.locator('.group-menu').getByText('创建群聊').click()
+      }
+      await a.locator('#group-title').fill(title)
+      await a.locator('#group-alias').fill('阿文')
+      await a.locator('#confirm').click()
+      const pin = (await inviteCode(a)).replaceAll(' ', '')
+      await enterByName(b, '小林', pin, trigger !== '#group-open')
+      await a.getByText('允许入群').click()
+      await a.locator('[data-peer="小林"][title*="' + expected + '"]').waitFor()
+      await openPanel(b)
+      await b.locator('[data-peer="阿文"][data-reachable="yes"]').waitFor()
+    }
+    await joinRoom('产品讨论', '#group-open', 'WebRTC 直连')
+    const relay = await localRelay(t)
+    for (const page of [a, b]) {
+      await page.evaluate(({ turn, username, password }) => {
+        window.RTCPeerConnection = class extends window.originalRTC {
+          constructor() {
+            super({
+              iceServers: [{ urls: turn, username, credential: password }],
+              iceTransportPolicy: 'relay',
+            })
+          }
+        }
+      }, relay)
+    }
+    await joinRoom('研发协作', '.section button', 'TURN 中继')
+    await a.getByRole('button', { name: '设置', exact: true }).click()
+    const modal = a.locator('.net-modal')
+    const panel = modal.locator('.diagnosis')
+    await panel.getByRole('button', { name: '一键诊断' }).click()
+    await panel.getByRole('status').getByText('连接正常', { exact: true }).waitFor()
+    assert.doesNotMatch(await modal.innerText(), /小林|P2P|TURN|产品讨论|研发协作/)
+    const shot = async (name) => {
+      if (process.env.DIAGNOSIS_SHOTS) {
+        await modal.screenshot({ path: join(process.env.DIAGNOSIS_SHOTS, name + '.png'), scale: 'css' })
+      }
+    }
+    await a.locator('.toast').waitFor({ state: 'hidden' })
+    await shot('全局诊断')
+    await panel.getByRole('button', { name: '详情' }).click()
+    const rooms = panel.locator('.diagnosis-room')
+    assert.equal(await rooms.count(), 2)
+    const direct = rooms.filter({ hasText: '产品讨论' })
+    const relayed = rooms.filter({ hasText: '研发协作' })
+    assert.match(await direct.innerText(), /P2P 直连 1 · 中继 0/)
+    assert.match(await relayed.innerText(), /P2P 直连 0 · 中继 1/)
+    assert.match(await direct.locator('.diagnosis-member').innerText(), /@小林\s*P2P 直连/)
+    assert.match(await relayed.locator('.diagnosis-member').innerText(), /@小林\s*TURN 中继/)
+    await shot('多群详情')
+    await panel.getByRole('button', { name: '收起' }).click()
+    assert.equal(await rooms.count(), 0)
+  }
+)
 
 test(
   '后台运行 · 关闭窗口后进程及 MCP 仍可用，再次打开保留草稿',
@@ -258,6 +452,9 @@ test(
     assert.equal(await page.locator('.composer textarea').inputValue(), '未发送的草稿')
     await page.getByRole('button', { name: '设置', exact: true }).click()
     await page.getByRole('button', { name: '一键诊断' }).click()
+    await page.locator('.diagnosis').getByText('连接异常').waitFor()
+    assert.equal(await page.locator('.diagnosis-details').count(), 0)
+    await page.locator('.diagnosis').getByRole('button', { name: '详情' }).click()
     await page
       .locator('.diagnosis')
       .getByText(/最近心跳/)
@@ -272,7 +469,7 @@ test(
 
 test(
   '本机离线发件箱 · 原设备重连、跨重启投递、历史查询和去重',
-  { skip: process.env.LIVE_EMQX !== '1', timeout: 75000 },
+  { timeout: 75000 },
   async (t) => {
     const [a, b] = await createPair(t, '回传验证')
     const call = a.dispatch.call
@@ -296,12 +493,7 @@ test(
     await a.page.locator('#post').click()
     await a.page.getByText('待发送 · 连通后自动发送').nth(1).waitFor()
     await a.app.close()
-    const app = await _electron.launch({
-      args: [resolve('.')],
-      env: { ...process.env, DESK_TEST_HOME: a.home, DESK_TEST_VAULT: vaultKey },
-    })
-    const page = await app.firstWindow()
-    a.apps.push({ app, page })
+    const { page } = await restartMember(a, a.signaling)
     page.setDefaultTimeout(24000)
     await page.getByText('待发送 · 连通后自动发送').nth(1).waitFor()
     assert.equal((await call('tandem_task', { id: ticket })).state, 'queued')
@@ -336,7 +528,7 @@ test(
 )
 test(
   '群资料 · 修改群名和本群昵称，同步显示、@ 私信、MCP、重启与凭据隔离',
-  { skip: process.env.LIVE_EMQX !== '1', timeout: 115000 },
+  { timeout: 115000 },
   async (t) => {
     const [a, b] = await createPair(t, '产品研发组')
     const before = await b.page.evaluate(async () => (await window.desk.roomList())[0])
@@ -379,6 +571,81 @@ test(
       { target, device, project, ticket: stale.ticket, text: '过期任务' },
       true
     )
+  }
+)
+
+test(
+  '群级权限与提醒 · 群主统一设置，成员不能改，群消息和闲聊默认提醒',
+  { timeout: 70000 },
+  async (t) => {
+    const [a, b] = await createPair(t, '权限演练')
+    for (const page of [a.page, b.page]) {
+      await openPanel(page, 'settings')
+      assert.equal(await page.locator('#room-mode').inputValue(), 'off')
+      assert.deepEqual(await page.locator('#room-mode option').allTextContents(), [
+        '只读分析',
+        '暂停执行',
+      ])
+      assert.equal(
+        await page.locator('#member-access,#automatic,[data-trust],[data-mode]').count(),
+        0
+      )
+    }
+    const owner = a.page.locator('#room-mode')
+    const guest = b.page.locator('#room-mode')
+    assert.equal(await guest.isDisabled(), true)
+    for (const limit of ['read', 'off']) {
+      await owner.selectOption(limit)
+      await b.page.waitForFunction(
+        (value) => document.querySelector('#room-mode')?.value === value,
+        limit
+      )
+      assert.equal(await guest.inputValue(), limit)
+    }
+    const card = await b.page.evaluate(async () => (await window.desk.roomList())[0])
+    assert.deepEqual(card.allowed, [])
+    assert.equal(card.autoRead, false)
+    assert.equal(card.mode, 'off')
+    assert.equal(await b.page.evaluate(() => typeof window.desk.roomAllow), 'undefined')
+    const denied = await b.page.evaluate(
+      (id) =>
+        window.desk.agents({
+          op: 'groupGrant',
+          groupId: id,
+          principal: 'AA000001',
+          mode: 'local',
+          revision: 0,
+        }),
+      card.id
+    )
+    assert.equal(denied.ok, false)
+    const blocked = await b.page.evaluate(async (id) => {
+      const room = await window.desk.roomRead(id)
+      room.directory.policy = { kind: 'team', mode: 'read', revision: 99 }
+      try {
+        await window.desk.roomSave(room, false)
+        return false
+      } catch {
+        return true
+      }
+    }, card.id)
+    assert.ok(blocked)
+    for (const page of [a.page, b.page]) {
+      await page.locator('#settings-toggle').click()
+      assert.equal((await page.evaluate(() => window.desk.runtime())).alerts, true)
+    }
+    for (const [text, title] of [
+      ['联调开始', '收到群消息'],
+      ['@小林 你好', '收到新私信'],
+    ]) {
+      await a.page.locator('.composer textarea').fill(text)
+      await a.page.locator('#post').click()
+      const notice = b.page.locator('.arrival')
+      await notice.getByText(title + ' · @阿文').waitFor()
+      assert.ok(!(await notice.innerText()).includes(text))
+      await notice.getByText('查看').click()
+      await b.page.locator('[id^=message-]:focus').waitFor()
+    }
   }
 )
 
@@ -461,7 +728,7 @@ test('群工作目录 · 两端各自选择目录，接单范围与回传绑定�
   await reply.getByText('查看').click()
   await a.page.locator('#reply-' + ticket + ':focus').waitFor()
   await b.page.getByRole('button', { name: '设置', exact: true }).click()
-  await b.page.getByRole('checkbox', { name: '收到新任务或回复时提醒我' }).uncheck()
+  await b.page.getByRole('checkbox', { name: '收到群消息、私信、任务或回复时提醒我' }).uncheck()
   await b.page.locator('#confirm').click()
   await b.page.locator('.modal').waitFor({ state: 'hidden' })
   const next = await call('tandem_status', { target })
@@ -550,17 +817,17 @@ test(
     await page.locator('#confirm').click()
     await page.locator('.modal').waitFor({ state: 'hidden' })
     assert.equal(
-      parse(readFileSync(cfg, 'utf8')).mcp_servers.tandem_dispatch.enabled_tools.length,
-      9
+      parse(readFileSync(cfg, 'utf8')).mcp_servers.cowork.enabled_tools.length,
+      12
     )
     assert.deepEqual(await call('tandem_status'), { connected: false })
     await page.evaluate(() => window.desk.setDispatch(false))
     assert.equal(readFileSync(cfg, 'utf8'), original)
-    const { tandem_classify: _, tandem_progress: _progress, ...v08Tools } = server.tools
+    const v08Tools={...old.tools,tandem_accept:{approval_mode:'prompt'},tandem_complete:{approval_mode:'approve'}}
     const v08Server = {
       ...server,
       tools: v08Tools,
-      enabled_tools: server.enabled_tools.filter((n) => !['tandem_progress','tandem_classify'].includes(n)),
+      enabled_tools: [...old.enabled_tools,'tandem_inbox','tandem_accept','tandem_complete','tandem_members'],
     }
     const v08 = legacy.replace(
       stringify({ mcp_servers: { tandem_dispatch: old } }),
@@ -569,7 +836,7 @@ test(
     writeFileSync(cfg, v08)
     assert.equal((await page.evaluate(() => window.desk.dispatchInfo())).mode, 'upgrade')
     assert.equal((await page.evaluate(() => window.desk.setDispatch(true))).mode, 'on')
-    assert(readFileSync(cfg, 'utf8').includes('tandem_classify'))
+    assert(readFileSync(cfg, 'utf8').includes('cowork_classify'))
     await page.evaluate(() => window.desk.setDispatch(false))
     assert.equal(readFileSync(cfg, 'utf8'), original)
     const oldReceiver = {
@@ -583,7 +850,7 @@ test(
     writeFileSync(cfg, v06)
     assert.equal((await page.evaluate(() => window.desk.dispatchInfo())).mode, 'upgrade')
     assert.equal((await page.evaluate(() => window.desk.setDispatch(true))).mode, 'on')
-    assert.equal(readFileSync(cfg, 'utf8').includes('tandem_members'), true)
+    assert.equal(readFileSync(cfg, 'utf8').includes('cowork_members'), true)
     await page.evaluate(() => window.desk.setDispatch(false))
     assert.equal(readFileSync(cfg, 'utf8'), original)
     const foreign = original + '\n[mcp_servers.tandem_dispatch]\ncommand="custom"\n'
@@ -623,6 +890,217 @@ test(
   }
 )
 test(
+  '常驻菜单 · 离线入口、收起展开、群聊草稿和群工具',
+  { skip: process.env.LIVE_EMQX === '1', timeout: 35000 },
+  async (t) => {
+    const { app, page } = await launch(t, 'workspace-menu')
+    const win = await app.browserWindow(page)
+    await win.evaluate((w) => w.setContentSize(840, 630))
+    await page.context().setOffline(true)
+    const side = page.locator('.workspace-sidebar')
+    const menu = (name) => side.getByRole('button', { name, exact: true })
+    const active = async (name) => {
+      await menu(name).click()
+      await side.locator('[aria-current=page]').filter({ hasText: name }).waitFor()
+      assert.ok(await page.locator('main').isHidden())
+    }
+    await active('任务中心')
+    await page.locator('.work-connection button').click()
+    await page.locator('.group-menu').getByText('创建群聊').click()
+    await page.locator('#group-title').fill('桌面端研发群')
+    await page.locator('#group-alias').fill('小林')
+    await page.locator('#confirm').click()
+    const draft = page.locator('.composer textarea')
+    await draft.fill('未发送的群聊草稿')
+    await page.locator('#members-toggle').click()
+    assert.equal(await page.locator('#member-access').count(), 0)
+    await openPanel(page, 'settings')
+    await page.locator('#group-tools').click()
+    const chosen = page.getByLabel('选择协作群')
+    await chosen.waitFor()
+    assert.equal(
+      await chosen.inputValue(),
+      (await page.evaluate(() => window.desk.roomList()))[0].id
+    )
+    await active('待我审批')
+    await page.locator('#group-panel').waitFor({ state: 'hidden' })
+    await active('执行记录')
+    await active('Agent 管理')
+    await page.getByRole('button', { name: 'AI 工具', exact: true }).click()
+    await page.locator('.am-proxy-chip').first().waitFor()
+    const width = (await side.boundingBox()).width
+    await side.locator('.workspace-toggle').click()
+    assert.ok((await side.boundingBox()).width < width)
+    await menu('手机与权限').click()
+    await page.locator('#phone-pairing').waitFor()
+    await side.locator('.workspace-toggle').click()
+    assert.equal((await side.boundingBox()).width, width)
+    await side.locator('.resume').click()
+    await draft.waitFor()
+    assert.equal(await draft.inputValue(), '未发送的群聊草稿')
+    await active('任务中心')
+    await page.keyboard.press('Escape')
+    await draft.waitFor()
+    assert.equal(await draft.inputValue(), '未发送的群聊草稿')
+  }
+)
+
+test(
+  'Agent 管理 · 桌面真实 IPC 和默认关闭的出站权限',
+  { skip: process.env.LIVE_EMQX === '1', timeout: 30000 },
+  async (t) => {
+    const { page } = await launch(t, 'agent-settings')
+    await page.getByRole('button', { name: 'Agent 管理', exact: true }).click()
+    const panel = page.getByRole('region', { name: '助手与权限' })
+    await panel.getByRole('button', { name: '新建第一个 Agent', exact: true }).waitFor()
+    await panel.getByRole('button', { name: 'AI 工具',exact:true }).click()
+    await panel.getByRole('button', { name: '添加 AI 工具' }).waitFor()
+    await panel.getByText('DeepSeek Harness', { exact: true }).first().waitFor()
+    const first = await page.evaluate(() => window.desk.agents({ op: 'status' }))
+    assert.equal(first.ok, true)
+    assert.equal(first.state.outbound, false)
+    assert.deepEqual(
+      first.state.agents.map((a) => a.kind),
+      ['codex', 'dsh']
+    )
+    assert.equal(first.state.phone.devices.length, 0)
+    assert.equal(
+      (await page.evaluate(() => window.desk.agents({ op: 'status', principal: 'spoof' }))).ok,
+      false
+    )
+    await page.screenshot({ path: 'test-output/agent-manager.png', scale: 'css' })
+    await page.getByRole('button', { name: '返回群聊' }).click()
+    await panel.waitFor({ state: 'hidden' })
+  }
+)
+
+test(
+  '设置弹窗 · 标题栏重叠时仍可点击关闭，滚动和缩放窗口后恢复拖动区',
+  { skip: process.env.LIVE_EMQX === '1', timeout: 30000 },
+  async (t) => {
+    const { page, app } = await launch(t, 'settings-close')
+    const header = page.locator('main > header')
+    const settings = page.getByRole('button', { name: '设置', exact: true })
+    const dialog = page.locator('.net-modal')
+    const close = dialog.getByRole('button', { name: '关闭', exact: true })
+    const window = await app.browserWindow(page)
+    for (const [width, height, scroll, offset] of [
+      [1080, 742, 1, 0],
+      [840, 630, 0, -12],
+      [1080, 742, 0.5, 12],
+    ]) {
+      await window.evaluate((win, size) => win.setContentSize(...size), [width, height])
+      await settings.click()
+      await dialog.getByText('登录时启动', { exact: true }).waitFor()
+      // 展开中继配置，使精简后的设置仍覆盖标题栏重叠和长表单滚动场景。
+      await dialog.locator('.connection-fields summary').click()
+      await dialog.locator('.net-body').evaluate((body, fraction) => {
+        body.scrollTop = (body.scrollHeight - body.clientHeight) * fraction
+      }, scroll)
+      const box = await close.boundingBox()
+      const x = box.x + box.width / 2
+      const y = box.y + box.height / 2
+      assert.ok(y < (await header.boundingBox()).height, '覆盖关闭按钮与窗口拖动区重叠的场景')
+      await checkDialogButton(page, '关闭')
+      await page.mouse.click(x + offset, y + offset)
+      await dialog.waitFor({ state: 'hidden' })
+      assert.equal(await header.evaluate(dragRegion), 'drag')
+    }
+  }
+)
+
+test(
+  '多层弹窗 · Agent 表单阻止拖动，返回、关闭与取消后逐层恢复',
+  { skip: process.env.LIVE_EMQX === '1', timeout: 30000 },
+  async (t) => {
+    const { app, page } = await launch(t, 'nested-dialogs')
+    const win = await app.browserWindow(page)
+    await win.evaluate((w) => w.setContentSize(840, 630))
+    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    await click('Agent 管理')
+    await click('AI 工具')
+    const top = page.locator('.am-workspace > .am-heading')
+    assert.equal(await top.evaluate(dragRegion), 'drag')
+    await click('添加 AI 工具')
+    const sheet = page.locator('.am-sheet')
+    await sheet.getByText('自定义 AI 工具', { exact: true }).click()
+    await sheet.getByText('本机程序', { exact: true }).click()
+    assert.equal(await top.evaluate(dragRegion), 'no-drag')
+    await sheet.locator('.am-body').evaluate((body) => {
+      body.scrollTop = body.scrollHeight
+    })
+    await checkDialogButton(page, '上一步')
+    await checkDialogButton(page, '关闭对话框')
+    await click('上一步')
+    await click('关闭对话框')
+    await sheet.waitFor({ state: 'hidden' })
+    assert.equal(await top.evaluate(dragRegion), 'drag')
+    await click('设置')
+    assert.equal(await top.evaluate(dragRegion), 'no-drag')
+    await checkDialogButton(page, '关闭')
+    await click('取消')
+    await page.locator('.overlay').waitFor({ state: 'hidden' })
+    await click('返回群聊')
+    await page.locator('main > header').waitFor()
+    assert.equal(await page.locator('main > header').evaluate(dragRegion), 'drag')
+  }
+)
+
+test(
+  '群聊弹窗 · 新消息不挡侧栏或搜索关闭按钮，长表单底部仍能关闭',
+  { skip: process.env.LIVE_EMQX === '1', timeout: 30000 },
+  async (t) => {
+    const { app, page } = await launch(t, 'group-dialogs')
+    const win = await app.browserWindow(page)
+    await win.evaluate((w) => w.setContentSize(840, 630))
+    await page.context().setOffline(true)
+    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    await page.locator('#group-open').click()
+    await checkDialogButton(page, '关闭')
+    await page.locator('#group-alias').fill('本机')
+    await page.locator('#confirm').click()
+    await openPanel(page)
+    const [{ id }] = await page.evaluate(() => window.desk.roomList())
+    await win.evaluate((w, room) => {
+      w.webContents.send('arrival', { room, key: '1', title: '收到新任务', from: '同事' }, false)
+    }, id)
+    await page.locator('.arrival').waitFor()
+    await checkButton(page, '关闭侧栏')
+    await checkButton(page, '关闭提醒')
+    await click('关闭侧栏')
+    await click('搜索本群记录')
+    await checkButton(page, '关闭搜索')
+    await click('关闭搜索')
+    await click('关闭提醒')
+    await click('修改群资料')
+    await checkDialogButton(page, '关闭')
+    await click('关闭')
+    await openPanel(page, 'settings')
+    await page.locator('#group-runtime').click()
+    await page.locator('.grant-directory').waitFor()
+    await win.evaluate((w) => w.webContents.setZoomFactor(1.75))
+    const scrolled = await page.locator('.modal-body').evaluate((body) => {
+      body.scrollTop = body.scrollHeight
+      return body.scrollTop
+    })
+    assert.ok(scrolled > 0, '放大后表单正文应可滚动')
+    await checkDialogButton(page, '关闭')
+    await checkButton(page, '取消')
+    await click('关闭')
+    await win.evaluate((w) => w.webContents.setZoomFactor(1))
+    await click('暂离群聊')
+    await checkDialogButton(page, '关闭')
+    await click('暂离')
+    await page.locator('#group-open').waitFor()
+    await click('忘记群组')
+    await checkDialogButton(page, '关闭')
+    await click('取消')
+    assert.equal(await page.locator('.resume').count(), 1)
+    assert.equal(await page.locator('main > header').evaluate(dragRegion), 'drag')
+  }
+)
+
+test(
   '桌面端首次打开和设置检查',
   { skip: process.env.LIVE_EMQX === '1', timeout: 30000 },
   async (t) => {
@@ -637,35 +1115,30 @@ test(
     for (const name of [
       '开启协作',
       '登录时启动',
-      '收到新任务或回复时提醒我',
+      '收到群消息、私信、任务或回复时提醒我',
       '收到回复时提醒原Agent会话',
     ]) {
       await page.getByRole('checkbox', { name, exact: true }).waitFor()
     }
-    const alerts = page.getByRole('checkbox', { name: '收到新任务或回复时提醒我' })
+    const alerts = page.getByRole('checkbox', { name: '收到群消息、私信、任务或回复时提醒我' })
     assert.ok(await alerts.isChecked())
     const fields = page.locator('.net-fields input')
     assert.equal(await fields.first().isVisible(), false)
     await page.screenshot({ path: 'test-output/settings.png', scale: 'css' })
     await page.getByText('连接配置', { exact: true }).click()
     assert.equal(await fields.first().inputValue(), 'wss://localhost:8084/mqtt')
-    if (process.env.MOCK_RELAY === '1') {
-      assert.ok(await fields.nth(3).evaluate((el) => el.value.length > 0 && el.disabled))
-      assert.ok(
-        await fields
-          .nth(4)
-          .evaluate((el) => el.type === 'password' && el.value.length > 0 && el.disabled)
-      )
-      await page.getByRole('button', { name: '使用自定义账号' }).click()
-      assert.equal(await fields.nth(3).inputValue(), '')
-      assert.equal(await fields.nth(4).inputValue(), '')
-      await page.getByRole('button', { name: '恢复默认设置' }).click()
-      assert.ok(await fields.nth(4).evaluate((el) => el.value.length > 0))
-      await fields.nth(2).fill('turn:example.invalid:3478')
-      assert.equal(await fields.nth(3).inputValue(), '')
-      assert.equal(await fields.nth(4).inputValue(), '')
-      await page.getByRole('button', { name: '恢复默认设置' }).click()
-    }
+    assert.equal(await page.getByRole('button', { name: '自托管' }).getAttribute('aria-pressed'), 'true')
+    assert.ok(await page.getByRole('button', { name: '官方服务' }).isDisabled())
+    assert.ok(await page.getByRole('button', { name: /查看源代码/ }).isVisible())
+    assert.equal(await fields.nth(3).inputValue(), '')
+    assert.equal(await fields.nth(4).inputValue(), '')
+    assert.equal(await fields.nth(4).getAttribute('type'), 'password')
+    await fields.nth(3).fill('demo')
+    await fields.nth(4).fill('example-only')
+    await fields.nth(2).fill('turn:example.invalid:3478')
+    assert.equal(await fields.nth(3).inputValue(), '')
+    assert.equal(await fields.nth(4).inputValue(), '')
+    await page.getByRole('button', { name: '恢复默认设置' }).click()
     await alerts.uncheck()
     await page.locator('#confirm').click()
     await page.locator('.modal').waitFor({ state: 'hidden' })
@@ -685,19 +1158,59 @@ test(
     await page.locator('.warn').waitFor()
   }
 )
-// 两个隔离的桌面进程走本地 WebRTC，MQTT 信令只在测试内存中交换。
+async function restartMember(instance, signaling, timeout) {
+  const { home } = instance
+  let entry = resolve('.')
+  if (signaling) {
+    // 已入群的设备在页面加载后立即重连。先挂上测试信令，再放行应用原本的首次加载。
+    entry = join(home, 'restart.cjs')
+    writeFileSync(
+      entry,
+      `
+      const { BrowserWindow } = require('electron')
+      const load = BrowserWindow.prototype.loadFile
+      const ready = new Promise(resolve => { globalThis.startTestWindow = resolve })
+      BrowserWindow.prototype.loadFile = function(...args) {
+        return ready.then(() => load.apply(this, args))
+      }
+      require(${JSON.stringify(resolve('build/main.cjs'))})`
+    )
+  }
+  const app = await _electron.launch({
+    args: [entry],
+    timeout,
+    env: { ...process.env, DESK_TEST_HOME: home, DESK_TEST_VAULT: vaultKey },
+  })
+  try {
+    if (signaling) {
+      await app.context().routeWebSocket(/^wss:\/\//, signaling)
+      await app.context().addInitScript(localRTC)
+      await app.evaluate(() => globalThis.startTestWindow())
+    }
+    const restored = { app, page: await app.firstWindow() }
+    instance.apps.push(restored)
+    return restored
+  } catch (error) {
+    await app.close().catch(() => {})
+    throw error
+  }
+}
+function localRTC() {
+  const Peer = window.RTCPeerConnection
+  window.RTCPeerConnection = class extends Peer {
+    constructor(config) {
+      super({ ...config, iceServers: [] })
+    }
+  }
+}
+// 隔离的桌面进程走本地 WebRTC，MQTT 信令只在测试内存中交换。
 async function localNetwork(...clients) {
   const signaling = localSignal()
   for (const { page } of clients) {
     await page.routeWebSocket(/^wss:\/\//, signaling)
-    await page.evaluate(() => {
-      const Peer = window.RTCPeerConnection
-      window.RTCPeerConnection = class extends Peer {
-        constructor(config) {
-          super({ ...config, iceServers: [] })
-        }
-      }
-    })
+    // 群资料用例会重新加载渲染进程，重载后也不能使用外部 STUN 或 TURN。
+    await page.addInitScript(localRTC)
+    await page.evaluate(localRTC)
   }
   return signaling
 }
@@ -741,6 +1254,60 @@ function localSignal() {
 }
 
 test(
+  '加入群聊时仅接受在线邀请的回应，昵称提交前可返回换码',
+  { timeout: 40000 },
+  async (t) => {
+    const host = await launch(t, 'inviter')
+    const client = await launch(t, 'invited')
+    await localNetwork(host, client)
+    const page = client.page
+    page.setDefaultTimeout(15000)
+    await enterByName(host.page, '松鼠')
+    const digits = (await inviteCode(host.page)).replaceAll(' ', '')
+    const missing = String((Number(digits) + 1) % 100000000).padStart(8, '0')
+    const field = page.getByLabel('群验证码')
+    const verify = page.locator('#confirm')
+    await page.locator('#group-join').click()
+    assert(await verify.isDisabled())
+    await page.locator('.modal').screenshot({ path: 'test-output/enter-code.png', scale: 'css' })
+    await field.fill(missing + '1')
+    assert(await verify.isDisabled())
+    await field.fill(missing)
+    await verify.click()
+    await page.getByText('正在验证…').waitFor()
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    await page.locator('#group-join').click()
+    assert.equal(await field.inputValue(), '')
+    await field.fill(missing)
+    await field.press('Enter')
+    await page.getByRole('alert').filter({ hasText: '未收到群主回应' }).waitFor()
+    assert.equal(await page.locator('#group-alias').count(), 0)
+    const formatted = digits.replace(/(....)(....)/, '$1-$2')
+    await field.fill(formatted)
+    await verify.click()
+    const name = page.getByLabel('我在群里的昵称')
+    await name.waitFor()
+    assert.equal(await name.inputValue(), '')
+    assert.equal(await field.count(), 0)
+    await page.locator('.modal').screenshot({ path: 'test-output/enter-name.png', scale: 'css' })
+    await name.fill('昵称@')
+    await verify.click()
+    await page.getByText(/昵称限 1 至 16/).waitFor()
+    await page.getByText('更换验证码').click()
+    assert.equal(await page.locator('#group-alias').count(), 0)
+    assert.equal(await field.inputValue(), '')
+    assert.equal(await host.page.locator('.approvals').count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.desk.roomList()), [])
+    await field.fill(digits)
+    await verify.click()
+    await name.fill('云雀')
+    await name.press('Enter')
+    await host.page.locator('.approvals').filter({ hasText: '云雀' }).getByText('允许入群').click()
+    await page.locator('#members-toggle').waitFor()
+  }
+)
+
+test(
   '群聊右栏 · 双端邀请、折叠与搜索，入群自动处理私信并保留关闭设置',
   { timeout: 50000 },
   async (t) => {
@@ -758,9 +1325,9 @@ test(
           return { kind: 'result', text: '只读分析已完成，未发现重复记录。' }
         })
       })
-      await page.locator('#group-open').click()
-      await page.locator('#group-alias').fill(page === a ? '小林' : '周宁')
     }
+    await a.locator('#group-open').click()
+    await a.locator('#group-alias').fill('小林')
     await a.locator('#group-title').fill('产品研发群')
     await a.locator('#confirm').click()
     await a.locator('#members-toggle').waitFor()
@@ -772,14 +1339,11 @@ test(
     )
     await openPanel(a, 'settings')
     assert(await a.locator('#auto-group').isChecked())
-    await a.locator('#automatic.active-rule').click()
-    assert(await a.locator('#auto-read').isChecked())
-    await a.keyboard.press('Escape')
-    await a.locator('.modal').waitFor({ state: 'detached' })
+    assert.equal(await a.locator('#room-mode').inputValue(),'read')
+    assert.equal(await a.locator('#automatic').count(),0)
     const code = await inviteCode(a)
     await a.locator('#members-toggle').click()
-    await b.locator('#group-pin').fill(code.replaceAll(' ', ''))
-    await b.locator('#confirm').click()
+    await enterByName(b, '周宁', code)
     await a.getByText('允许入群').waitFor()
     assert.equal(await a.locator('#group-panel').count(), 0)
     await a.getByText('允许入群').click()
@@ -816,7 +1380,21 @@ test(
         assert(r === g && g === b, color)
       }
     }
-    await checkPalette('.bubble, .chat-avatar, #post')
+    const background = (selector) =>
+      b
+        .locator(selector)
+        .first()
+        .evaluate((node) => getComputedStyle(node).backgroundColor)
+    assert.equal(await background('.saved-row.current'), 'rgb(224, 241, 235)')
+    assert.equal(await background('.mine .bubble'), 'rgb(225, 241, 235)')
+    assert.equal(await background('article:not(.mine) .bubble'), 'rgb(242, 244, 244)')
+    assert.equal(await background('.mine .chat-avatar'), 'rgb(32, 79, 70)')
+    await b
+      .locator('#post')
+      .evaluate((button) =>
+        Promise.all(button.getAnimations().map((animation) => animation.finished))
+      )
+    assert.equal(await background('#post'), 'rgb(133, 157, 150)')
     await b.screenshot({ path: 'test-output/chat-default.png' })
     await openPanel(b, 'settings')
     await b.mouse.move(20, 20)
@@ -865,8 +1443,7 @@ test(
     await a.locator('.resume').click()
     await openPanel(a, 'settings')
     assert.equal(await a.locator('#auto-group').isChecked(), false)
-    await a.locator('#automatic').click()
-    assert.equal(await a.locator('#auto-read').isChecked(), false)
+    assert.equal(await a.locator('#room-mode').inputValue(),'off')
     assert.equal(await a.locator('[data-trust]:checked').count(), 0)
   }
 )
@@ -889,19 +1466,37 @@ test(
     }
     await create('开发甲')
     await page.locator('.section button').click()
-    await page.getByRole('button', { name: '创建群聊', exact: true }).waitFor()
+    await page.locator('.group-menu').getByText('创建群聊').click()
     await create('开发乙')
     assert.equal(await page.locator('nav .resume').count(), 2)
+    const groupStyle = () =>
+      page.locator('nav .resume').evaluateAll((rows) =>
+        rows.map((row) => {
+          const icon = getComputedStyle(row.querySelector('.group-avatar'))
+          const title = getComputedStyle(row.querySelector('b'))
+          return [icon.backgroundColor, icon.color, title.color, title.fontWeight]
+        })
+      )
+    const originalStyles = await groupStyle()
+    assert.equal(await page.locator('nav .group-avatar svg').count(), 2)
     const ids = await page.evaluate(async () => {
       const rooms = await window.desk.roomList()
       await Promise.all(rooms.map((room) => window.desk.readHistory(room.id)))
       return rooms.map((room) => room.id)
     })
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('button', { name: '一键诊断' }).click()
+    await page.locator('.diagnosis').getByText('连接异常').waitFor()
+    await page.locator('.diagnosis').getByRole('button', { name: '详情' }).click()
+    const namesInReport = await page.locator('.diagnosis-heading b').allTextContents()
+    assert.deepEqual(namesInReport.sort(), ids.map((id) => '开发协作 · ' + id.slice(0, 6).toUpperCase()).sort())
+    await page.locator('.net-modal').getByRole('button', { name: '取消' }).click()
     await page.locator('.resume').first().click()
     await page
       .locator('.current')
       .getByText(/开发甲/)
       .waitFor()
+    assert.deepEqual(await groupStyle(), originalStyles)
     await page.evaluate(async (rooms) => {
       await Promise.all(rooms.map((id) => window.desk.readHistory(id)))
     }, ids)
@@ -927,7 +1522,12 @@ test(
       }
     }, ids)
     await page.screenshot({ path: 'test-output/groups012.png' })
+    assert.deepEqual(await groupStyle(), originalStyles)
     await openPanel(page, 'settings')
+    assert.equal(
+      await page.locator('.group-summary .group-avatar').innerHTML(),
+      await page.locator('.current .group-avatar').innerHTML()
+    )
     await page.getByRole('button', { name: '暂离群聊' }).click()
     await page.locator('#confirm').click()
     await page.locator('#group-open').waitFor()
@@ -938,20 +1538,16 @@ test(
 )
 test(
   '三人协作群 · 并发入群 · @昵称 私密派单 · 接单回传与离线状态',
-  { skip: process.env.LIVE_EMQX !== '1', timeout: 115000 },
+  { timeout: 115000 },
   async (t) => {
     const a = await launch(t, 'owner')
     const b = await launch(t, 'dev')
     const c = await launch(t, 'test')
+    const signaling = process.env.LIVE_EMQX === '1' ? undefined : await localNetwork(a, b, c)
     const boss = await connectDispatch(t, a)
     const dev = await connectDispatch(t, b)
     const qa = await connectDispatch(t, c)
-    const enter = async (p, name, code = '') => {
-      await p.locator('#group-open').click()
-      await p.locator('#group-alias').fill(name)
-      await p.locator('#group-pin').fill(code.replaceAll(' ', ''))
-      await p.locator('#confirm').click()
-    }
+    const enter = enterByName
     for (const { page } of [a, b, c]) {
       page.setDefaultTimeout(20000)
     }
@@ -971,13 +1567,14 @@ test(
         await instance.page.locator('.check b').innerText()
       )
       await request.getByText('允许入群').click()
-      await disableAuto(instance.page)
+      await openPanel(instance.page)
       if (instance === b) {
         earlyDirectory = readFileSync(join(b.home, 'groups.v1.dat'))
         assert.equal((await b.page.evaluate(() => window.desk.roomList()))[0].count, 2)
       }
     }
     await disableAuto(a.page)
+    await Promise.all([disableAuto(b.page),disableAuto(c.page)])
     const members = async (peer) => (await peer.call('tandem_members')).members
     const ready = async (peer) => {
       for (let i = 0; i < 80; i++) {
@@ -995,6 +1592,7 @@ test(
     for (const page of [a.page, c.page]) {
       await page.getByText('大家好，测试群消息').waitFor()
     }
+    await b.page.getByText('已送达',{exact:true}).waitFor()
     assert.deepEqual((await qa.call('tandem_inbox')).messages, [])
     assert.deepEqual((await boss.call('tandem_inbox')).messages, [])
     const target = '@小林'
@@ -1144,13 +1742,7 @@ test(
     }
     t.diagnostic('三人在线、定向收发、群主离线、重名拦截、免码重新入群均通过')
     const restart = async (instance, auto = true) => {
-      const app = await _electron.launch({
-        args: [resolve('.')],
-        env: { ...process.env, DESK_TEST_HOME: instance.home, DESK_TEST_VAULT: vaultKey },
-        timeout: 18000,
-      })
-      const p = await app.firstWindow()
-      instance.apps.push({ app, page: p })
+      const { app, page: p } = await restartMember(instance, signaling, 18000)
       p.setDefaultTimeout(28000)
       p.on('pageerror', (e) => t.diagnostic(e.message.slice(0, 130)))
       if (auto) {
@@ -1237,7 +1829,7 @@ test(
 )
 
 test(
-  '自动执行 · Mac 找不到 Codex 时保留勾选，手选后为两位成员保存授权',
+  '群执行环境 · Mac 选择 Codex 和工作目录不改变全群只读模式',
   { skip: process.platform !== 'darwin', timeout: 45000 },
   async (t) => {
     // 模拟 Codex 写回配置时移除最后一行注释并追加插件市场表，再启动桌面端。
@@ -1285,7 +1877,7 @@ test(
     const { createRoom, admit, keys, welcome } = (await import(file)).default
     const self = await page.evaluate(async () => (await window.desk.settings()).profile.device)
     const guest = await keys()
-    let owner = await createRoom('orders-demo', 'AA000001', '群主')
+    let owner = await createRoom('orders-demo', 'AA000001', '群主', 'team')
     owner = await admit(owner, { device: 'AA000002', name: '测试', key: (await keys()).public })
     owner = await admit(owner, { device: self, name: '本机', key: guest.public })
     const record = { ...welcome(owner), self, privateKey: guest.private }
@@ -1293,17 +1885,12 @@ test(
     assert(initial.auto && initial.autoRead)
     assert.deepEqual(initial.allowed, ['AA000001', 'AA000002'])
     assert.equal(initial.local, undefined)
-    assert.equal((await page.evaluate((id) => window.desk.roomAllow(id, []), record.id)).ok, true)
+    assert.equal(await page.evaluate(() => typeof window.desk.roomAllow), 'undefined')
     await page.reload()
     await openPanel(page, 'settings')
-    await page.locator('#automatic').click()
-    const privacy = page.locator('.grant-info')
-    const localNotice = page.locator('.modal').getByText(/完全访问时/)
-    assert.equal(await privacy.locator('p').first().isVisible(), false)
-    assert.equal(await localNotice.count(), 0)
-    await privacy.locator('summary').click()
-    assert.equal(await privacy.locator('p').first().isVisible(), true)
-    await privacy.locator('summary').click()
+    await page.locator('#group-runtime').click()
+    assert.equal(await page.locator('[data-mode],[data-trust],#personal-engine').count(), 0)
+    await page.getByText(/只读分析仅使用/).waitFor()
     const version = await app.evaluate(({ app }) => app.getVersion())
     assert.equal(await page.locator('.version').innerText(), 'v' + version)
     const selected = join(home, '选中的 Codex.app')
@@ -1322,40 +1909,31 @@ test(
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
     }, selected)
     const allowed = () => page.evaluate(async () => (await window.desk.roomList())[0].allowed)
-    for (const name of ['群主', '测试']) {
-      await page.locator('[data-trust="' + name + '"]').check()
-    }
-    await page.locator('#confirm').click()
-    await page.getByText(/未找到 Codex 的后台程序/).waitFor()
-    assert.deepEqual(await allowed(), [])
+    assert.deepEqual(await allowed(), ['AA000001', 'AA000002'])
     await page.locator('#choose-codex').click()
     await page.getByRole('button', { name: '恢复自动查找' }).waitFor()
     assert.equal(JSON.parse(readFileSync(join(home, 'desk.json'), 'utf8')).codexApp, selected)
-    assert.equal(await page.locator('[data-trust]:checked').count(), 2)
-    assert.deepEqual(await allowed(), [])
-    await page.locator('#confirm').click()
-    await page.locator('#automatic.active-rule').waitFor()
     assert.deepEqual(await allowed(), ['AA000001', 'AA000002'])
-    await page.locator('#automatic').click()
+    await page.locator('#confirm').click()
+    await page.locator('.modal').waitFor({ state: 'hidden' })
+    await page.locator('#group-runtime').click()
     await page.getByRole('button', { name: '恢复自动查找' }).click()
     await page.getByText('由 macOS 查找 Codex').waitFor()
     assert.equal(JSON.parse(readFileSync(join(home, 'desk.json'), 'utf8')).codexApp, undefined)
     assert.deepEqual(await allowed(), ['AA000001', 'AA000002'])
     await page.locator('#choose-codex').click()
     await page.getByRole('button', { name: '恢复自动查找' }).waitFor()
-    const grant = (devices) =>
-      page.evaluate(([id, peers]) => window.desk.roomAllow(id, peers), [record.id, devices])
-    assert.deepEqual(await grant([self]), { ok: false, reason: 'members' })
     await page.evaluate(() => window.desk.setDispatch(false))
-    assert.deepEqual(await grant(['AA000001']), { ok: false, reason: 'mcp' })
     const disabled = readFileSync(cfg, 'utf8')
     assert.equal(disabled, '\n[marketplaces.local]\nsource = "/test"\n')
     const custom = disabled + '\n[mcp_servers.tandem_dispatch]\ncommand = "custom"\n'
     writeFileSync(cfg, custom)
-    await page.locator('#confirm').click()
-    await page.getByText(/Codex 配置冲突，授权未保存/).waitFor()
+    await assert.rejects(
+      page.evaluate(() => window.desk.setDispatch(true)),
+      /同名配置/
+    )
     assert.equal(readFileSync(cfg, 'utf8'), custom)
-    assert.equal(await page.locator('[data-trust]:checked').count(), 2)
+    assert.equal(await page.locator('[data-trust]').count(), 0)
     assert.deepEqual(await allowed(), ['AA000001', 'AA000002'])
     writeFileSync(cfg, disabled)
     await page.evaluate(() => window.desk.setDispatch(true))
@@ -1364,7 +1942,7 @@ test(
     const access = () => page.evaluate(async () => (await window.desk.roomList())[0].local)
     assert.equal(await access(), undefined)
     const forged = await page.evaluate(
-      ([id, path]) => window.desk.roomAllow(id, ['AA000001'], { path, devices: ['AA000001'] }),
+      ([id, path]) => window.desk.roomWorkspace(id, path, false),
       [record.id, workdir]
     )
     assert.deepEqual(forged, { ok: false, reason: 'project' })
@@ -1372,24 +1950,16 @@ test(
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
     }, workdir)
     await page.getByText('选择目录', { exact: true }).click()
-    await page.locator('[data-mode="测试"]').selectOption('local')
-    await localNotice.waitFor()
-    await page.locator('[data-mode="测试"]').selectOption('read')
-    await localNotice.waitFor({ state: 'detached' })
-    await page.locator('[data-mode="测试"]').selectOption('local')
+    assert.equal(await page.locator('#personal-engine').count(), 0)
     await page.locator('#confirm').click()
     await page.locator('.modal').waitFor({ state: 'detached' })
-    assert.deepEqual((await access()).devices, ['AA000002'])
-    assert((await access()).path.endsWith('本机工作目录'))
+    const directory = () => page.evaluate(async () => (await window.desk.roomList())[0].workdir)
+    assert.equal(await access(), undefined)
+    assert.equal(await directory(), workdir)
     await page.reload()
     await openPanel(page, 'settings')
-    await page.locator('#automatic').click()
-    assert.equal(await page.locator('[data-mode="测试"]').inputValue(), 'local')
-    assert.equal(await page.locator('[data-mode="群主"]').inputValue(), 'read')
-    await localNotice.waitFor()
-    await page.locator('[data-trust="测试"]').uncheck()
-    await localNotice.waitFor({ state: 'detached' })
-    await page.getByRole('button', { name: '取消', exact: true }).click()
+    assert.equal(await page.locator('#room-mode').inputValue(), 'read')
+    assert.ok(await page.locator('#room-mode').isDisabled())
     const sidebar = page.getByRole('button', { name: '更改 Codex 工作目录' })
     assert.equal(await sidebar.getAttribute('title'), workdir)
     const nextDir = join(home, '另一个工程')
@@ -1400,16 +1970,13 @@ test(
     await sidebar.click()
     await page.getByText(nextDir, { exact: true }).waitFor()
     await page.getByRole('button', { name: '取消', exact: true }).click()
-    assert.equal((await access()).path, workdir)
+    assert.equal(await directory(), workdir)
     await sidebar.click()
-    await page.getByRole('button', { name: '保存目录和授权设置' }).click()
+    await page.locator('#confirm').click()
     await page.locator('.modal').waitFor({ state: 'detached' })
-    assert.equal((await access()).path, nextDir)
-    assert.deepEqual((await access()).devices, ['AA000002'])
-    assert.deepEqual(await allowed(), ['AA000001', 'AA000002'])
-    assert.equal((await grant([])).ok, true)
+    assert.equal(await directory(), nextDir)
     assert.equal(await access(), undefined)
-    assert.deepEqual(await allowed(), [])
+    assert.deepEqual(await allowed(), ['AA000001', 'AA000002'])
     await page.reload()
     await openPanel(page, 'settings')
     assert.equal(await sidebar.getAttribute('title'), nextDir)
@@ -1422,7 +1989,7 @@ test(
     await page.reload()
     await openPanel(page, 'settings')
     assert.equal(await sidebar.getAttribute('title'), workdir)
-    assert.deepEqual(await allowed(), [])
+    assert.deepEqual(await allowed(), ['AA000001', 'AA000002'])
     assert.equal(await access(), undefined)
   }
 )
@@ -1452,10 +2019,14 @@ function replyFromModel(res, text) {
 }
 test(
   '自动执行 · 入群时补齐 MCP · 自建信令换网后免码重连 · 防止重复执行',
-  { skip: process.env.LIVE_EMQX !== '1', timeout: 118000 },
+  {
+    skip: process.env.LIVE_EMQX !== '1' && !existsSync('/Applications/Codex.app'),
+    timeout: 118000,
+  },
   async (t) => {
     const a = await launch(t, 'autoSender'),
       b = await launch(t, 'autoRecipient')
+    const signaling = process.env.LIVE_EMQX === '1' ? undefined : await localNetwork(a, b)
     const calls = []
     let release
     const hold = new Promise((done) => {
@@ -1481,7 +2052,11 @@ test(
       const result = isReview
         ? {
             question: '',
-            chatReply: text.includes('哈喽') ? '你好呀！' : text.includes('收到谢谢') ? '不客气～' : '',
+            chatReply: text.includes('哈喽')
+              ? '你好呀！'
+              : text.includes('收到谢谢')
+                ? '不客气～'
+                : '',
             intent: text.includes('请删除测试文件')
               ? 'manual'
               : /收到谢谢|哈喽/.test(text)
@@ -1497,9 +2072,12 @@ test(
       replyFromModel(
         res,
         !isReview && text.includes('继续核对上次的公式')
-          ? '沿用原会话核对完成。'
+          ? JSON.stringify({ outcome: 'completed', summary: '沿用原会话核对完成。' })
           : !isReview && text.includes('repeatedPayOrder')
-            ? '公式 123 × 456 = 56088\n' + '保留一行内容。'.repeat(620) + '完成截图排查'
+            ? JSON.stringify({
+                outcome: 'completed',
+                summary: '公式 123 × 456 = 56088\n' + '保留一行内容。'.repeat(620) + '完成截图排查',
+              })
             : JSON.stringify(result)
       )
     })
@@ -1520,14 +2098,12 @@ test(
     writeFileSync(cfg, original)
     for (const { page } of [a, b]) {
       page.setDefaultTimeout(27000)
-      await page.locator('#group-open').click()
     }
+    await a.page.locator('#group-open').click()
     await a.page.locator('#group-alias').fill('测试')
     await a.page.locator('#confirm').click()
     const code = await inviteCode(a.page)
-    await b.page.locator('#group-pin').fill(code.replaceAll(' ', ''))
-    await b.page.locator('#group-alias').fill('开发')
-    await b.page.locator('#confirm').click()
+    await enterByName(b.page, '开发', code)
     await a.page.getByText('允许入群').click()
     await openPanel(b.page)
     let back = b.page.locator('[data-peer="测试"][data-reachable="yes"]')
@@ -1554,12 +2130,8 @@ test(
       await b.page.getByText(text, { exact: true }).waitFor()
     }
     await send('请检查未授权消息')
-    await openPanel(b.page, 'settings')
-    await b.page.locator('#automatic').click()
-    await b.page.locator('[data-trust="测试"]').check()
-    await b.page.screenshot({ path: 'test-output/authorize10.png' })
-    await b.page.locator('#confirm').click()
-    await b.page.locator('#automatic.active-rule').waitFor()
+    await groupMode(a.page, 'read')
+    await groupMode(b.page, 'read')
     await send('请核对群消息', false)
     await send('请删除测试文件')
     await b.page.getByText(/需人工判断/).waitFor()
@@ -1579,12 +2151,20 @@ test(
     assert(calls.every((x) => !x.tools.some((k) => k !== 'message_user')))
     await b.page.screenshot({ path: 'test-output/auto10.png' })
     await send('请核对 RETRYCASE 的返回值')
-    await a.page.locator('article').filter({hasText:'RETRYCASE'}).locator('.agent-activity').waitFor({timeout:12000})
+    await a.page
+      .locator('article')
+      .filter({ hasText: 'RETRYCASE' })
+      .locator('.agent-activity')
+      .waitFor({ timeout: 12000 })
     await a.page.getByText('对方已接单').waitFor()
     for (let i = 0; i < 50 && calls.length < 7; i++) {
       await pause(60)
     }
     assert.equal(calls.length, 7)
+    if (signaling) {
+      // 模拟信令不受浏览器离线开关影响，重启前拒绝该设备新建信令连接。
+      await b.page.routeWebSocket(/^wss:\/\//, (socket) => socket.close())
+    }
     await b.page.context().setOffline(true)
     await b.page.evaluate(() => window.debugPC.close())
     await b.app.evaluate(({ BrowserWindow }) =>
@@ -1595,14 +2175,7 @@ test(
     release()
     await b.page.getByText('重连后将回传给原成员').waitFor()
     await b.app.close()
-    const restored = await _electron.launch({
-      args: [resolve('.')],
-      env: { ...process.env, DESK_TEST_HOME: b.home, DESK_TEST_VAULT: vaultKey },
-    })
-    const reopened = await restored.firstWindow()
-    b.apps.push({ app: restored, page: reopened })
-    b.app = restored
-    b.page = reopened
+    Object.assign(b, await restartMember(b, signaling))
     b.page.setDefaultTimeout(28000)
     await openPanel(b.page)
     back = b.page.locator('[data-peer="测试"][data-reachable="yes"]')
@@ -1616,11 +2189,9 @@ test(
     assert.equal(await a.page.locator('.approvals').count(), 0)
     await a.page.screenshot({ path: 'test-output/restore10.png' })
     await openPanel(b.page, 'settings')
-    await b.page.locator('#automatic').click()
-    await b.page.locator('[data-mode="测试"]').selectOption('local')
-    await b.page.locator('#confirm').click()
-    await b.page.locator('.modal').waitFor({ state: 'detached' })
-    assert.deepEqual((await getRoom()).local.devices, (await getRoom()).allowed)
+    assert.ok(await b.page.locator('#room-mode').isDisabled())
+    assert.equal(await b.page.locator('#room-mode option[value=local]').count(), 0)
+    assert.equal((await getRoom()).local, undefined)
     const image = await a.page.screenshot()
     await a.page
       .locator('.composer input[type=file]')
@@ -1633,7 +2204,7 @@ test(
     await b.page.locator('.bug-image').waitFor()
     await a.page.getByText(/完成截图排查/).waitFor()
     await b.page.getByText('对方已收到').nth(4).waitFor()
-    await b.page.getByText('在 Codex 中查看').waitFor()
+    assert.equal(await b.page.getByText('在 Codex 中查看').count(), 0)
     assert((await a.page.getByText(/完成截图排查/).innerText()).includes('123 × 456 = 56088'))
     assert.equal(calls.length, 9)
     for (const c of calls.slice(7)) {
@@ -1642,7 +2213,7 @@ test(
       assert(c.text.includes('凭据1') && c.text.includes('凭据2'))
       assert(c.text.includes('repeatedPayOrder.xhtml') && c.text.includes('cancelOrder.xhtml'))
     }
-    assert(calls[8].tools.some((k) => k !== 'message_user'))
+    assert.ok(!calls[8].tools.some((k) => k !== 'message_user'))
     await b.page.screenshot({ path: 'test-output/project113.png' })
     await a.page.getByRole('button', { name: '继续追问' }).last().click()
     await send('请继续核对上次的公式')
@@ -1652,15 +2223,16 @@ test(
         (await window.desk.readHistory(room)).filter((r) => r.threadId).map((r) => r.threadId),
       card.id
     )
-    assert.equal(threads.length, 2)
-    assert.equal(threads[0], threads[1])
+    assert.equal(threads.length, 0)
+    await disableAuto(a.page)
+    await disableAuto(b.page)
     const origin = await connectDispatch(t, { ...b, original })
     const dest = '@测试'
     const { project, device, ticket } = await origin.call('tandem_status', { target: dest })
     const sent = await origin.client.callTool({
       name: 'tandem_assign',
       arguments: { target: dest, project, device, ticket, text: '核对本地排队提醒' },
-      _meta: { sessionId: threads[0] },
+      _meta: { sessionId: crypto.randomUUID() },
     })
     assert(!sent.isError)
     await a.page
@@ -1671,19 +2243,13 @@ test(
     await a.page.locator('#confirm').click()
     await b.page
       .locator('#reply-' + ticket)
-      .getByText(/已向原Agent会话排入提醒/)
-      .waitFor({ timeout: 12000 })
+      .getByText(/模拟专用回复/)
+      .waitFor()
     assert.equal((await origin.call('tandem_task', { id: ticket })).untrustedReply, '模拟专用回复')
     await origin.client.close()
-    t.diagnostic('隔离 Codex 内置 CLI 验证原线程提醒入队和 MCP 结果读取')
+    t.diagnostic('协作群只读分析没有本地线程，原始派单仍可读取回复')
     assert.equal(calls.length, 11)
-    t.diagnostic('断网并重启后原结果只回传一次，追问沿用相同 Codex 线程并看见上轮答案')
-
-    await openPanel(b.page, 'settings')
-    await b.page.locator('#automatic').click()
-    await b.page.locator('[data-trust="测试"]').uncheck()
-    await b.page.locator('#confirm').click()
-    await b.page.locator('#automatic.active-rule').waitFor({ state: 'detached' })
+    t.diagnostic('重启后原结果只回传一次，只读追问看到原会话内容')
     await send('请核对取消授权后的消息')
     await pause(400)
     assert.equal(calls.length, 11)
@@ -1729,16 +2295,15 @@ test(
     })
     for (const instance of [a, b]) {
       instance.page.setDefaultTimeout(18000)
-      await instance.page.locator('#group-open').click()
     }
+    await a.page.locator('#group-open').click()
     await a.page.locator('#group-alias').fill('小林')
     await a.page.locator('#confirm').click()
     const code = await inviteCode(a.page)
-    await page.locator('#group-alias').fill('小周')
-    await page.locator('#group-pin').fill(code.replaceAll(' ', ''))
-    await page.locator('#confirm').click()
+    await enterByName(page, '小周', code)
     await a.page.getByText('允许入群').click()
     await a.page.locator('[data-peer="小周"][data-reachable="yes"]').waitFor()
+    await disableAuto(a.page)
     await disableAuto(b.page)
     await b.page.locator('#members-toggle').click()
     await a.page.locator('#members-toggle').click()
@@ -1790,10 +2355,13 @@ test(
     await page.locator('.bug-image').evaluate((img) => img.decode())
     assert.equal(loads, 1)
     await page.locator('.image-thumb').click()
+    await checkDialogButton(page, '关闭预览')
+    await checkDialogButton(page, '原始大小')
     await page.getByRole('button', { name: '原始大小' }).click()
     await page.locator('dialog[open] .original').waitFor()
     await page.keyboard.press('Escape')
     await page.locator('.image-viewer').waitFor({ state: 'detached' })
+    assert.equal(await page.locator('main > header').evaluate(dragRegion), 'drag')
     const tiny =
       '![内嵌图](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+XH2ZVQAAAABJRU5ErkJggg==)'
     await send(tiny)
@@ -1811,6 +2379,7 @@ test(
     await copy('复制消息', detail)
     const answer = '### 结论\n- 状态正常\n- 结果为 `42`'
     await page.getByRole('button', { name: '回复', exact: true }).last().click()
+    await checkDialogButton(page, '关闭')
     await page.locator('.modal textarea').fill(answer)
     await page.locator('#confirm').click()
     await a.page.locator('.reply h3').waitFor()
@@ -1834,13 +2403,11 @@ test(
     const second = await connectDispatch(t, b)
     for (const side of [a, b]) {
       side.page.setDefaultTimeout(20000)
-      await side.page.locator('#group-open').click()
     }
+    await a.page.locator('#group-open').click()
     await a.page.locator('#group-alias').fill('开发')
     await a.page.locator('#confirm').click()
-    await b.page.locator('#group-alias').fill('测试')
-    await b.page.locator('#group-pin').fill((await inviteCode(a.page)).replaceAll(' ', ''))
-    await b.page.locator('#confirm').click()
+    await enterByName(b.page, '测试', await inviteCode(a.page))
     await a.page.getByText('允许入群').click()
     await a.page.locator('[data-peer="测试"][data-reachable="yes"]').waitFor()
     await disableAuto(a.page)
@@ -1925,17 +2492,17 @@ test(
 
 test(
   '群内设置 · 显示未连通原因、保留聊天与已有通道、重试后恢复',
-  { skip: process.env.LIVE_EMQX !== '1', timeout: 90000 },
+  { timeout: 90000 },
   async (t) => {
     const { page: a } = await launch(t, 'routeOwner')
     const { page: b } = await launch(t, 'routePeer')
     const { page: c } = await launch(t, 'routePending')
+    if (process.env.LIVE_EMQX !== '1') {
+      await localNetwork({ page: a }, { page: b }, { page: c })
+    }
     const enter = async (page, name, pin = '') => {
       page.setDefaultTimeout(30000)
-      await page.locator('#group-open').click()
-      await page.locator('#group-alias').fill(name)
-      await page.locator('#group-pin').fill(pin)
-      await page.locator('#confirm').click()
+      await enterByName(page, name, pin)
       if (pin) {
         await a.getByText('允许入群').click()
         await openPanel(page)
@@ -1972,12 +2539,14 @@ test(
     })
     await enter(c, '丙', pin)
     await b.locator('.settings .pending-count').waitFor()
+    await b.locator('[data-peer="丙"][title*="未配置 TURN"]').waitFor()
     await b.locator('.sidefoot .settings').filter({ hasText: '设置' }).click()
-    await b
-      .locator('.peer-routes')
-      .getByText(/未配置 TURN 中继账号/)
-      .waitFor()
-    await b.locator('.peer-routes').getByText('WebRTC 直连').waitFor()
+    await b.getByRole('button', { name: '一键诊断' }).click()
+    await b.locator('.diagnosis').getByText('部分连接异常').waitFor()
+    assert.doesNotMatch(await b.locator('.net-modal').innerText(), /@丙|@甲|未配置 TURN/)
+    await b.locator('.diagnosis').getByRole('button', { name: '详情' }).click()
+    await b.locator('.diagnosis-member').getByText(/未配置 TURN 中继账号/).waitFor()
+    await b.locator('.diagnosis-member').getByText(/P2P 直连/).waitFor()
     await b.getByText('连接配置', { exact: true }).click()
     assert(await b.locator('.net-fields input').first().isDisabled())
     await b.evaluate(() => window.restoreRTC())
@@ -1994,76 +2563,7 @@ test(
   }
 )
 
-test(
-  '内部包 · 两台全新客户端无需输入凭据即可使用团队中继',
-  {
-    skip: process.env.LIVE_TEAM_RELAY !== '1',
-    timeout: 90000,
-  },
-  async (t) => {
-    const { page: a, home } = await launch(t, 'relay-owner')
-    const { page: b } = await launch(t, 'relay-peer')
-    for (const page of [a, b]) {
-      page.setDefaultTimeout(26000)
-      await page.getByText('设置', { exact: true }).click()
-      await page.getByText('连接配置', { exact: true }).click()
-      await page.getByText(/已内置团队中继/).waitFor()
-      const inputs = page.locator('.net-fields input')
-      assert.ok(await inputs.nth(3).evaluate((el) => !!el.value && el.disabled))
-      assert.ok(
-        await inputs.nth(4).evaluate((el) => !!el.value && el.type === 'password' && el.disabled)
-      )
-      await page.getByRole('checkbox', { name: '新连接只走 TURN 中继' }).check()
-      await page.locator('#confirm').click()
-      await page.locator('#group-open').click()
-    }
-    await a.locator('#group-title').fill('研发协作')
-    await a.locator('#group-alias').fill('小周')
-    await a.locator('#confirm').click()
-    const pin = (await inviteCode(a)).replaceAll(' ', '')
-    await b.locator('#group-pin').fill(pin)
-    await b.locator('#group-alias').fill('小林')
-    await b.locator('#confirm').click()
-    await a.getByText('允许入群').click()
-    await a.locator('[data-peer="小林"][title*="TURN 中继"]').waitFor()
-    await openPanel(b)
-    await b.locator('[data-peer="小周"][title*="TURN 中继"]').waitFor()
-    await a.locator('.composer textarea').fill('已经连上了，可以一起看日志了。')
-    await a.locator('#post').click()
-    await b.getByText('已经连上了，可以一起看日志了。').waitFor()
-    await b.locator('.composer textarea').fill('好，我来复查订单状态。')
-    await b.locator('#post').click()
-    await a.getByText('好，我来复查订单状态。').waitFor()
-    await b.screenshot({ path: 'test-output/relay015.png', scale: 'css' })
-    await b.getByRole('button', { name: '设置', exact: true }).click()
-    await b.getByRole('button', { name: '一键诊断' }).click()
-    await b
-      .locator('.diagnosis')
-      .getByText(/已取得中继地址/)
-      .waitFor()
-    await b
-      .locator('.diagnosis')
-      .getByText(/小周 · TURN 中继/)
-      .waitFor()
-    await b.locator('.diagnosis').scrollIntoViewIfNeeded()
-    await b.screenshot({ path: 'test-output/diagnostics015.png', scale: 'css' })
-    await b.locator('.modal').getByRole('button', { name: '取消' }).click()
-    const colors = await b
-      .locator('.tag i, .memberlist i')
-      .evaluateAll((dots) => dots.map((dot) => getComputedStyle(dot).backgroundColor))
-    assert.deepEqual(colors, Array(3).fill('rgb(22, 163, 106)'))
-    const settings = JSON.parse(readFileSync(join(home, 'desk.json'), 'utf8'))
-    assert.equal(settings.net.password, '')
-    assert.equal(settings.net.username, '')
-    assert(!settings.encrypted)
-    assert(settings.net.relayOnly)
-    await a.reload()
-    await a.locator('[data-peer="小林"][title*="TURN 中继"]').waitFor()
-    assert(await a.evaluate(async () => (await window.desk.settings()).net.relayOnly))
-  }
-)
-
-async function createAutoPair(t, title, answers) {
+async function createAutoPair(t, title, answers, personal = false) {
   const calls = []
   const mock = createServer(async (req, res) => {
     if (!req.url.endsWith('/responses')) {
@@ -2095,6 +2595,17 @@ async function createAutoPair(t, title, answers) {
     'model_provider="mock"\nmodel="gpt-5.4"\n[model_providers.mock]\nname="Mock"\nwire_api="responses"\nbase_url="http://127.0.0.1:' +
     mock.address().port +
     '/v1"\n'
+  if (personal) {
+    const a = await launch(t, 'personal', config)
+    const { page } = a
+    await page.context().setOffline(true)
+    await page.locator('#group-open').click()
+    await page.locator('#group-kind').selectOption('personal')
+    await page.locator('#group-alias').fill('本人')
+    await page.locator('#confirm').click()
+    await page.locator('.composer textarea').waitFor()
+    return { a, calls }
+  }
   const [a, b] = await createPair(t, title, config)
   await a.page.locator('#members-toggle').click()
   const input = a.page.locator('.composer textarea')
@@ -2108,6 +2619,136 @@ async function createAutoPair(t, title, answers) {
   return { a, b, calls, input, send, click, rows }
 }
 
+test('个人群 · 写入暂停时未选择项目也不能进入本地执行', { timeout: 30000 }, async (t) => {
+  const { page } = await launch(t, 'pausedPersonal')
+  await page.context().setOffline(true)
+  await page.locator('#group-open').click()
+  await page.locator('#group-kind').selectOption('personal')
+  await page.locator('#group-alias').fill('本人')
+  await page.locator('#confirm').click()
+  await page.locator('.composer textarea').waitFor()
+  const reason = await page.evaluate(async () => {
+    const [card] = await window.desk.roomList()
+    const current = await window.desk.roomRead(card.id)
+    try {
+      await window.desk.runAuto({room:card.id,device:current.self,id:'4'.repeat(32),
+        project:card.project,agentRevision:card.revision,text:'检查本机执行状态'})
+      return ''
+    } catch (error) {
+      return error.message
+    }
+  })
+  assert.match(reason, /群内执行已暂停或权限已变更/)
+})
+
+test(
+  '个人群 · 只接受本机请求，支持本地续接、暂停、只读与重启',
+  { skip: !existsSync('/Applications/Codex.app'), timeout: 58000 },
+  async (t) => {
+    const task = { intent: 'task', question: '', chatReply: '' }
+    const {
+      a: { page, app },
+      calls,
+    } = await createAutoPair(
+      t,
+      '个人群',
+      [
+        task,
+        '本地计算结果是十二。',
+        task,
+        '本地追问结果是十三。',
+        task,
+        { outcome: 'completed', summary: '只读校验完成。' },
+      ],
+      true
+    )
+    const card = () => page.evaluate(async () => (await window.desk.roomList())[0])
+    const rows = () =>
+      page.evaluate(async () => window.desk.readHistory((await window.desk.roomList())[0].id))
+    const send = async (text) => {
+      await page.locator('.composer textarea').fill(text)
+      await page.locator('#post').click()
+    }
+    const info = await card()
+    assert.ok(info.personal)
+    assert.equal(info.mode, 'local')
+    await page.getByRole('button',{name:'问 Agent',exact:true}).click()
+    await page.getByText(/个人群 · 本地模式。每个项目/).waitFor()
+    await page.getByLabel('关闭本群 Agent').click()
+    await page.locator('.composer textarea').fill('设置')
+    await page.getByRole('button',{name:'设置',exact:true}).click()
+    const locale=page.locator('.interface-language select')
+    await locale.selectOption('en')
+    await page.locator('.net-modal').getByText('Launch at login',{exact:true}).waitFor()
+    assert.equal(await page.locator('.composer textarea').inputValue(),'设置')
+    await locale.selectOption('zh-Hant')
+    await page.locator('.net-modal').getByText('登入時啟動',{exact:true}).or(page.locator('.net-modal').getByText('登錄時啟動',{exact:true})).waitFor()
+    await locale.selectOption('zh-Hans')
+    await page.locator('.net-modal').getByRole('button',{name:'关闭',exact:true}).click()
+    assert.equal((await card()).id,info.id)
+    assert.equal(await page.locator('.composer textarea').inputValue(),'设置')
+    await page.locator('.composer textarea').fill('')
+    await openPanel(page)
+    assert.equal(await page.locator('#invite-member,#member-access').count(), 0)
+    await openPanel(page, 'settings')
+    assert.deepEqual(await page.locator('#room-mode option').allTextContents(), [
+      '只读分析',
+      '暂停执行',
+      '本地模式',
+    ])
+    await page.locator('#group-runtime').click()
+    await page.locator('#personal-engine').selectOption('dsh')
+    if (process.platform === 'darwin') {
+      assert.equal(await page.locator('.modal details').count(), 0)
+      await page.getByText(/请先在 DeepSeek Harness 中打开项目/).waitFor()
+    }
+    await page.getByRole('button', { name: '取消', exact: true }).click()
+    assert.equal((await card()).harness, false)
+    await page.keyboard.press('Escape')
+    await send('请计算五加七')
+    await page.getByText(/本地计算结果是十二/).waitFor({ timeout: 18000 })
+    await app.evaluate(({ dialog }) => {
+      dialog.showMessageBox = async () => ({ response: 1 })
+    })
+    const ready = await page.evaluate(async () => {
+      const { state } = await window.desk.agents({ op: 'status' })
+      const agentRef = state.agents.find((a) => a.kind === 'codex').agentRef
+      const result = await window.desk.agents({ op: 'probe', agentRef })
+      return result.state?.agents.find((a) => a.agentRef === agentRef)?.status
+    })
+    assert.equal(ready, 'ready')
+    await page.getByRole('button', { name: '问 Agent', exact: true }).click()
+    await page.getByText('添加项目 Agent', { exact: true }).click()
+    await page.getByPlaceholder('例如：前端助手').fill('资料检查')
+    await page.getByText('核对并加入', { exact: true }).click()
+    await page.locator('.forum-member').waitFor({ timeout: 6000 })
+    await page.getByLabel('关闭本群 Agent').click()
+    const otherAgent = page.locator('.target-strip button').filter({ hasText: '资料检查' })
+    assert.equal(await otherAgent.isEnabled(), true)
+    await page.getByRole('button', { name: '继续追问' }).last().click()
+    assert.equal(await otherAgent.isDisabled(), true)
+    await send('请将上次结果加一')
+    await page.getByText(/本地追问结果是十三/).waitFor()
+    const threads = (await rows()).map((r) => r.threadId)
+    assert.ok(threads[0])
+    assert.equal(threads[0], threads[1])
+    await disableAuto(page)
+    await page.keyboard.press('Escape')
+    assert.equal(await page.locator('#post').isDisabled(), true)
+    assert.equal(calls.length, 4)
+    assert.equal((await rows()).length, 2)
+    await groupMode(page, 'read')
+    await page.keyboard.press('Escape')
+    await send('请分析校验规则')
+    await page.getByText(/只读校验完成/).waitFor()
+    assert.equal((await rows()).at(-1).threadId, undefined)
+    await page.reload()
+    await openPanel(page, 'settings')
+    assert.equal((await card()).mode, 'read')
+    assert.equal((await card()).count, 1)
+    assert.equal(calls.length, 6)
+  }
+)
 test(
   '闲聊 · 两端自动处理仅私发短句，支持追问，不接单也不循环回复',
   { skip: process.env.LIVE_EMQX === '1' || !existsSync('/Applications/Codex.app'), timeout: 95000 },
@@ -2140,7 +2781,7 @@ test(
 )
 
 test(
-  '双向追问 · 两端私信澄清、补充、继续追问，可恢复草稿并续接本机线程',
+  '双向追问 · 两端只读分析、补充和继续追问，换群权限后旧对话不能续接',
   { skip: process.env.LIVE_EMQX === '1' || !existsSync('/Applications/Codex.app'), timeout: 95000 },
   async (t) => {
     const task = { intent: 'task', question: '', chatReply: '' }
@@ -2151,9 +2792,9 @@ test(
       { intent: 'question', question: '', chatReply: '' },
       { outcome: 'completed', summary: '再乘 2 得 84。' },
       task,
-      '请补充 · 需要转换成哪个单位？',
+      { outcome: 'clarify', summary: '需要转换成哪个单位？' },
       task,
-      '换算结果是 3000 米。',
+      { outcome: 'completed', summary: '换算结果是 3000 米。' },
     ]
     const { a, b, calls, input, send, click, rows } = await createAutoPair(t, '多轮问答', answers)
     await send('@小林 帮我把两个数相加')
@@ -2214,13 +2855,11 @@ test(
         db.close()
       }
     }
-    await openPanel(b.page, 'settings')
-    await b.page.locator('#automatic').click()
-    await b.page.locator('#auto-read').uncheck()
-    await b.page.locator('[data-trust="阿文"]').check()
-    await b.page.locator('[data-mode="阿文"]').selectOption('local')
-    await b.page.locator('#confirm').click()
-    await b.page.locator('.modal').waitFor({ state: 'detached' })
+    await disableAuto(a.page)
+    await disableAuto(b.page)
+    await groupMode(a.page, 'read')
+    await groupMode(b.page, 'read')
+    await a.page.locator('#members-toggle').click()
     await send('@小林 请转换 3 公里的单位')
     await a.page
       .locator('.clarification')
@@ -2233,8 +2872,7 @@ test(
       .getByText(/换算结果是 3000 米/)
       .waitFor()
     const threads = (await rows()).filter((r) => r.threadId)
-    assert.equal(threads.length, 2)
-    assert.equal(threads[0].threadId, threads[1].threadId)
+    assert.equal(threads.length, 0)
     assert.equal(calls.length, 9)
     assert.match(calls[8].input, /需要转换成哪个单位/)
     assert.doesNotMatch(calls[8].input, /两数之和/)
@@ -2338,10 +2976,12 @@ server.serve_forever()`,
   }
   await openPanel(a.page)
   await a.page.locator('[data-peer="小林"][data-reachable="yes"]').waitFor()
-  await a.page.locator('.work-bar').getByText('排查自动建单').waitFor()
-  await page.locator('.work-bar button').click()
+  await a.page.getByTitle('任务中心 · 排查自动建单').waitFor()
+  await page.getByRole('button', { name: '任务中心', exact: true }).click()
   assert.equal(await page.locator('.work-dialog input[name=pair]').count(), 0)
   await page.locator('.wk-list').waitFor()
+  const closeWork = await checkButton(page, '关闭任务中心')
+  assert.equal(await closeWork.evaluate(dragRegion), 'no-drag')
   const close = () => page.getByRole('button', { name: '关闭任务中心' }).click()
   await close()
   const question = '帮我排查退款回调未生效'
@@ -2433,29 +3073,315 @@ server.serve_forever()`,
 })
 
 test(
-  '跨仓库联调示例 · 私信核对退款单位，补充接口版本后收到结论',
+  'Bug 排查示例 · 测试同事直接请开发同事的 Agent 排查导出漏单',
   { skip: process.env.LIVE_EMQX === '1' || !existsSync('/Applications/Codex.app'), timeout: 80000 },
   async (t) => {
     // 示例使用隔离的 Codex 配置及模拟模型，不获取任何真实项目或账号。
-    const { a, calls, send, click, rows } = await createAutoPair(t, '前后端联调', [
-      { intent: 'unclear', question: '你调用的是 v1 还是 v2？两个版本的金额单位不同。', chatReply: '' },
+    const { a, calls, send, click, rows } = await createAutoPair(t, '订单回归测试', [
+      {
+        intent: 'unclear',
+        question: '导出时选了哪几天？还加了其他筛选条件吗？',
+        chatReply: '',
+      },
       { intent: 'task', question: '', chatReply: '' },
-      { outcome: 'completed', summary: 'v2 的 amount 收整数分。validateRefund 会拒绝小数，19.90 元应该传 1990。' },
+      {
+        outcome: 'completed',
+        summary: '导出代码把截止时间设在 7 日零点，漏掉了 7 日全天。建议取 8 日零点前的订单。未修改文件。',
+      },
     ])
-    await a.page.setViewportSize({ width: 1100, height: 960 })
-    await send('@小林 退款 19.90 元，传 amount = 19.9 返回 400。帮我查一下后端收元还是分？')
+    await a.page.setViewportSize({ width: 1080, height: 880 })
+    await send('@小林 回归测试发现订单列表有 128 条，导出只有 96 条。请查下代码，先别改文件。')
     await a.page.locator('.clarification').getByText('待你补充').waitFor()
     await click('补充信息')
-    await send('是 POST /v2/refunds。')
-    await a.page.locator('.reply').getByText(/19.90 元应该传 1990/).waitFor()
+    await send('6 月 1 日到 7 日，没加其他条件。少的 32 条全是 7 日的。')
+    await a.page.locator('.reply').getByText(/漏掉了 7 日全天/).waitFor()
     const messages = await rows()
     assert.equal(messages[1].replyTo, messages[0].id)
-    assert.match(calls[2].text, /v2\/refunds/)
-    assert.match(calls[2].text, /退款 19.90 元/)
+    assert.match(calls[2].text, /少的 32 条全是 7 日的/)
+    assert.match(calls[2].text, /列表有 128 条，导出只有 96 条/)
+    assert.match(calls[2].text, /先别改文件/)
     const close = a.page.getByRole('button', { name: '关闭提醒' })
     if (await close.isVisible()) {
       await close.click()
     }
-    await a.page.screenshot({ path: 'test-output/refund.png', scale: 'css' })
+    await a.page.screenshot({ path: 'test-output/bug-investigation.png', scale: 'css' })
+  }
+)
+
+test(
+  '公开问答 · 两台桌面使用同一输入框，公开答复不占用私信，也不清空私信草稿',
+  { skip: !existsSync('/Applications/Codex.app') || process.env.LIVE_EMQX === '1', timeout: 90000 },
+  async (t) => {
+    const { a, b, calls, rows, input } = await createAutoPair(t, '设计讨论', [
+      { outcome: 'completed', summary: '共有七个候选方案。' },
+    ])
+    await b.page.keyboard.press('Escape')
+    await b.app.evaluate(({ dialog }) => {
+      dialog.showMessageBox = async () => ({ response: 1 })
+    })
+    const status = await b.page.evaluate(async () => {
+      const st = await window.desk.agents({ op: 'status' })
+      const agentRef = st.state.agents.find((a) => a.kind === 'codex').agentRef
+      const result = await window.desk.agents({ op: 'probe', agentRef })
+      return result.state?.agents.find((a) => a.agentRef === agentRef)?.status
+    })
+    assert.equal(status, 'ready')
+    const open = (p) => p.getByRole('button', { name: '问 Agent', exact: true }).click()
+    await open(b.page)
+    await b.page.getByText('添加项目 Agent', { exact: true }).click()
+    await b.page.getByPlaceholder('例如：前端助手').fill('方案分析')
+    const face = (scope) =>
+      scope.locator('.bot-avatar').evaluate((icon) => [
+        icon.querySelector('svg').outerHTML,
+        getComputedStyle(icon).backgroundColor,
+      ])
+    const previewFace = await face(b.page.locator('.forum-head'))
+    await b.page.getByText('核对并加入', { exact: true }).click()
+    await b.page.locator('.forum-member').waitFor()
+    await b.page.getByLabel('关闭本群 Agent').click()
+    await input.fill('@')
+    await a.page.locator('.recipient-menu').getByText('指派任务',{exact:true}).click()
+    await input.fill('@小林 帮我查下这个问题')
+    await a.page.getByText(/当前群没有开启自动派单/).waitFor()
+    assert.equal(await a.page.locator('#post').isDisabled(),true)
+    await a.page.getByText('改为私信',{exact:true}).click()
+    assert.equal(await input.inputValue(),'@小林 帮我查下这个问题')
+    assert.equal(await a.page.locator('#post').innerText(),'发送')
+    await input.fill('@小林 这段内容保留在我的草稿里')
+    await open(a.page)
+    const member = a.page.locator('.forum-member').filter({ hasText: '方案分析' })
+    await member.locator('.bot-avatar .available').waitFor()
+    const selectedFace = await face(member)
+    assert.deepEqual(selectedFace, previewFace)
+    await member.getByRole('checkbox').check()
+    await a.page.getByText('公开提问 · 1', { exact: true }).click()
+    assert.deepEqual(await face(a.page.locator('.forum-selected')), selectedFace)
+    assert.equal(await input.inputValue(), '')
+    await input.fill('一共有几个候选方案？')
+    await a.page.locator('#post').click()
+    for (const p of [a.page, b.page]) {
+      await p.locator('.forum-message .message-md').getByText('共有七个候选方案。').waitFor()
+      assert.deepEqual(await face(p.locator('.forum-message')), selectedFace)
+      assert.equal(await p.locator('.forum-message').count(), 2)
+    }
+    await a.page.locator('.forum-actions').getByText('追问').click()
+    assert.match(await input.inputValue(),/共有七个候选方案/)
+    assert.doesNotMatch(await input.inputValue(),/小林/)
+    await a.page.locator('.forum-actions').getByText('转交复核').click()
+    await a.page.getByLabel('关闭本群 Agent').click()
+    await a.page.getByLabel('退出公开提问').click()
+    assert.equal(await input.inputValue(), '@小林 这段内容保留在我的草稿里')
+    assert.equal(calls.length, 1)
+    assert.ok(!calls[0].input.includes('保留在我的草稿'))
+    assert.equal((await rows()).length, 0)
+    const id = await a.page.evaluate(async () => (await window.desk.roomList())[0].id)
+    const result = await a.app.evaluate(async ({ ipcMain, BrowserWindow }, room) => {
+      const win = BrowserWindow.getAllWindows().find((w) =>
+        w.webContents.getURL().includes('index.html')
+      )
+      ipcMain.removeHandler('announcement-take')
+      ipcMain.removeHandler('announcement-done')
+      const outcome = new Promise((resolve) => {
+        ipcMain.handle('announcement-take', () => ({
+          room,
+          id: 'e'.repeat(32),
+          body: '今天同步一下会议时间',
+        }))
+        ipcMain.handle('announcement-done', (_, event) => resolve(event.result))
+      })
+      win.webContents.send('announcement-ready', 'test')
+      return outcome
+    }, id)
+    assert.equal(result, 'published')
+    await b.page.getByText('今天同步一下会议时间').waitFor()
+    assert.equal((await rows())[0].type, 'chat')
+    assert.equal(await input.inputValue(), '@小林 这段内容保留在我的草稿里')
+  }
+)
+
+test(
+  '项目管理 · 双群共用一个项目，工具页独立，修改、暂停、重新加载、删除保留目录',
+  { skip: process.env.LIVE_EMQX === '1', timeout: 55000 },
+  async (t) => {
+    const { page, app, home } = await launch(t, 'project-tools')
+    await page.context().setOffline(true)
+    const win = await app.browserWindow(page)
+    await win.evaluate((w) => w.setContentSize(880, 660))
+    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    for (const title of ['文档组', '设计组']) {
+      if (title === '文档组') {
+        await page.locator('#group-open').click()
+      } else {
+        await page.locator('.section button').click()
+        await page.locator('.group-menu').getByText('创建群聊').click()
+      }
+      await page.locator('#group-title').fill(title)
+      await page.locator('#group-alias').fill('小林')
+      await page.locator('#confirm').click()
+      await page.locator('.composer textarea').waitFor()
+    }
+    const folder = join(home, 'project')
+    mkdirSync(folder)
+    await app.evaluate(({ dialog }, folder) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] })
+      dialog.showMessageBox = async () => ({ response: 1 })
+    }, folder)
+    await click('Agent 管理')
+    await click('新建第一个 Agent')
+    const drawer = page.locator('.project-drawer')
+    const preview = drawer.getByRole('button', { name: '更换头像' }).locator('.portrait-preview')
+    const initial = await preview.evaluate((icon) => icon.outerHTML)
+    await drawer.getByLabel('Agent 名称').fill('文档助手')
+    assert.equal(await preview.locator('svg').count(), 1)
+    assert.notEqual(await preview.evaluate((icon) => icon.outerHTML), initial)
+    await drawer.getByLabel(/简介/).fill('资料核对')
+    await click('更换头像')
+    await click('头像 🐳')
+    await click('选择目录')
+    await drawer.getByText(folder).waitFor()
+    await drawer.getByRole('switch', { name: '开启协作' }).check()
+    await click('加入的群')
+    const groupDialog = page.getByRole('dialog', { name: '加入的群' })
+    for (const title of ['设计组', '文档组']) {
+      const avatar = (row) => row.locator('.group-avatar').evaluate((icon) => icon.outerHTML)
+      assert.equal(
+        await avatar(groupDialog.locator('.project-check').filter({ hasText: title })),
+        await avatar(page.locator('.resume').filter({ hasText: title }))
+      )
+      await groupDialog.getByLabel(new RegExp(title)).check()
+    }
+    await click('完成')
+    await click('创建 Agent')
+    const list = page.getByRole('region', { name: '我的 Agent' })
+    await list.getByText('2 个群').waitFor()
+    assert.equal(await list.locator('.project-icon').innerText(), '🐳')
+    const get = () =>
+      page.evaluate(async () => (await window.desk.projects({ op: 'catalog' })).catalog)
+    const [project] = (await get()).projects
+    assert.equal(project.rooms.length, 2)
+    assert.equal(project.root, folder)
+    await click('编辑 文档助手')
+    const details = page.getByRole('region', { name: 'Agent 详情' })
+    await details.getByLabel('Agent 名称').fill('笔记助手')
+    await details.getByRole('switch').click()
+    assert.equal((await get()).projects[0].name, '文档助手')
+    assert.equal((await get()).projects[0].enabled, false)
+    await details.getByRole('switch').click()
+    await click('保存')
+    await list.getByText('笔记助手').waitFor()
+    await list.getByRole('switch').click()
+    await page.waitForFunction(
+      () =>
+        document.querySelector('.project-entry [role=switch]')?.getAttribute('aria-checked') ===
+        'false'
+    )
+    await page.reload()
+    await click('Agent 管理')
+    await list.getByText('笔记助手').waitFor()
+    assert.equal(await list.getByRole('switch').isChecked(), false)
+    await click('AI 工具')
+    await click('添加 AI 工具')
+    for (const title of ['Qoder', 'WorkBuddy']) {
+      await page.locator('.am-sheet').getByText(title, { exact: true }).click()
+      await page.locator('.am-sheet').getByText(/--acp/).waitFor()
+      await click('上一步')
+    }
+    await click('关闭对话框')
+    for (const name of ['豆包', '千问', 'Kimi', 'MiniMax']) {
+      await click('添加 AI 工具')
+      await page.locator('.am-sheet').getByText(name, { exact: true }).click()
+      await drawer.getByLabel('API Key').waitFor()
+      await click('取消')
+    }
+    await click('添加 AI 工具')
+    await page.locator('.am-sheet').getByText('千问', { exact: true }).click()
+    assert.equal(await drawer.getByLabel('模型或接入点 ID').inputValue(), 'qwen-plus')
+    assert.equal(await drawer.getByRole('button', { name: '保存连接' }).isDisabled(), true)
+    await drawer.getByLabel('模型或接入点 ID').fill('example-model')
+    await drawer.getByLabel('API Key').fill('example-fixture-key')
+    await click('保存连接')
+    await page.getByText('example-model', { exact: true }).waitFor()
+    assert.ok(!JSON.stringify(await get()).includes('example-fixture-key'))
+    await click('返回 Agent 管理')
+    await click('编辑 笔记助手')
+    await details.getByLabel('使用的 AI 工具').selectOption('qwen')
+    await click('保存')
+    await list.getByText('千问 · example-model').waitFor()
+    assert.equal((await get()).projects[0].tool, 'qwen')
+    await click('编辑 笔记助手')
+    await click('删除 Agent')
+    await list.getByText('还没有 Agent').waitFor()
+    assert.ok(existsSync(folder))
+    assert.equal((await get()).cloud.length, 1)
+  }
+)
+
+test('启动 · 初始化期间重复打开只在准备完成后显示一个可用窗口', { timeout: 30000 }, async (t) => {
+  const { app, page } = await launch(t, 'repeatedStartup')
+  assert.equal(await app.evaluate(() => global.windowsBeforeSetup), 0)
+  assert.equal(app.windows().length, 1)
+  await page.getByRole('button', { name: 'Agent 管理', exact: true }).click()
+  await page.getByRole('button', { name: 'AI 工具', exact: true }).click()
+  await page.getByRole('button', { name: '添加 AI 工具', exact: true }).waitFor()
+})
+
+test('启动 · 首屏脚本中断后可在原窗口重新加载', { timeout: 30000 }, async (t) => {
+  const { page, app } = await launch(t, 'startupRetry')
+  const device = await page.evaluate(async () => (await window.desk.settings()).profile.device)
+  await page.route('**/view.js', (route) => route.abort(), { times: 1 })
+  await page.reload()
+  const retry = page.locator('#startup button')
+  await retry.waitFor()
+  await retry.click()
+  await page.locator('#group-open').waitFor()
+  assert.equal(await retry.isVisible(), false)
+  assert.equal(app.windows().length, 1)
+  assert.equal(await page.evaluate(async () => (await window.desk.settings()).profile.device), device)
+})
+
+test(
+  '建群直接新建并加入 Agent，群成员打开编辑再从详情返回群聊',
+  { skip: process.env.LIVE_EMQX === '1', timeout: 32000 },
+  async (t) => {
+    const { page, app, home } = await launch(t, 'create-and-attach')
+    const win = await app.browserWindow(page)
+    await win.evaluate((w) => w.setContentSize(880, 660))
+    await page.context().setOffline(true)
+    page.setDefaultTimeout(6000)
+    const errors = []
+    page.on('pageerror', (e) => errors.push(e.message))
+    const folder = join(home, 'project')
+    mkdirSync(folder)
+    await app.evaluate(({ dialog }, folder) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [folder] })
+      dialog.showMessageBox = async () => ({ response: 1 })
+    }, folder)
+    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    await page.locator('#group-open').click()
+    await page.locator('#group-title').fill('接口讨论')
+    await page.locator('#group-alias').fill('小周')
+    await click('新建 Agent')
+    const drawer = page.locator('.project-drawer')
+    await drawer.getByLabel('Agent 名称').fill('整理资料')
+    await click('选择目录')
+    await drawer.getByText(folder).waitFor()
+    await click('创建 Agent')
+    await page.locator('.join-options input:checked').waitFor()
+    await page.locator('#confirm').click()
+    await page.locator('.composer textarea').waitFor()
+    await openPanel(page)
+    await page.locator('.group-agents summary').click()
+    await page.locator('.group-agents').getByText('编辑', { exact: true }).click()
+    await page.getByRole('region', { name: 'Agent 详情' }).waitFor()
+    await click('连接详情')
+    await page.getByText('检查连接', { exact: true }).waitFor()
+    await page.locator('.project-drawer footer').getByText('关闭').click()
+    await click('1 个群')
+    await page
+      .getByRole('dialog', { name: '已加入的群' })
+      .getByText(/接口讨论/)
+      .click()
+    await page.locator('.composer textarea').waitFor()
+    assert.deepEqual(errors, [])
   }
 )

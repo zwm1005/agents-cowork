@@ -2,6 +2,8 @@ import { safeStorage, app } from 'electron'
 import { readFileSync, lstatSync, realpathSync } from 'node:fs'
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { z } from 'zod'
+import { mcpGrant, storedMcpGrant, type McpGrant } from './agents/mcp-grant'
+import { directoryAdvances } from './membership'
 import {
   type Profile,
   type RoomCard,
@@ -10,6 +12,9 @@ import {
   type AutoInput,
   type GrantFailure,
   grantInput,
+  groupPermits,
+  groupAccess,
+  legacyLimit,
   localGrant,
   savedRoom,
   taskID,
@@ -30,6 +35,20 @@ const schema = z.strictObject({
       workdir: z.string().optional(),
       room: savedRoom,
       muted: z.boolean().optional(),
+      // 仅在本机保存工作区和工具。群内唯一的执行模式在签名名单中。
+      settings: z
+        .strictObject({
+          revision: z.number().int().positive(),
+          folder: z.string(),
+          workFolder: z.string().optional(),
+          // 历史服务名冲突时保留原记录，但不将它作为有效授权返回。
+          mcp: storedMcpGrant.optional(),
+          dshFingerprint: z
+            .string()
+            .regex(/^[a-f0-9]{64}$/)
+            .optional(),
+        })
+        .optional(),
       allow: z
         .strictObject({
           autoRead: z.boolean().optional(),
@@ -54,6 +73,10 @@ const schema = z.strictObject({
   ),
 })
 type Store = z.infer<typeof schema>
+// 一次性本地版本把旧任务和当前设置隔开，不能复用旧成员授权编号。
+function nextRevision() {
+  return randomBytes(6).readUIntBE(0, 6) + 1
+}
 
 // Playwright 的临时用户目录使用测试进程的随机密钥，避免访问用户钥匙串。
 export function codec() {
@@ -112,11 +135,20 @@ export class Rooms {
   }
   list(s = this.read()): RoomCard[] {
     const self = this.profile().device
-    return s.rooms.flatMap(({ room, path, workdir, allow, muted }) => {
+    return s.rooms.flatMap(({ room, path, workdir, allow, muted, settings }) => {
       const me = room.directory.entries.find((m) => m.device === self)
       if (!me || room.self !== self) {
         return []
       }
+      const policy = groupAccess(room.directory)
+      const personal = policy?.kind === 'personal'
+      // 由签名名单生成收信范围，不持久化任何按成员设置的例外。
+      const devices =
+        policy && settings && policy.mode !== 'off'
+          ? room.directory.entries
+              .filter((e) => (personal ? e.device === self : e.device !== self))
+              .map((e) => e.device)
+          : []
       return [
         {
           id: room.id,
@@ -126,6 +158,7 @@ export class Rooms {
           name: namesFor(room).get(self)!,
           count: room.directory.entries.length,
           owner: !!room.ownerKey,
+          limit: legacyLimit(room.directory),
           auto: !muted,
           selected: s.active === room.id,
           autoRead: allow?.autoRead ?? false,
@@ -138,9 +171,27 @@ export class Rooms {
                 ...(allow.local.dsh ? { dsh: allow.local.dsh } : {}),
               }
             : undefined,
+          ...(policy
+            ? {
+                personal,
+                mode: policy.mode,
+                revision: settings?.revision,
+                allowed: devices,
+                autoRead: policy.mode === 'read',
+                local: undefined,
+                harness: !!settings?.dshFingerprint,
+                mcp: mcpGrant.safeParse(settings?.mcp).data,
+              }
+            : {}),
         },
       ]
     })
+  }
+  // 老群在收到群主的新版签名之前，仅允许手动聊天。
+  groupCards(cards = this.list()) {
+    return cards.map(({ limit, local, agentGrants, agentWaiting, ...card }) =>
+      card.mode ? card : { ...card, mode: 'off' as const, allowed: [], autoRead: false }
+    )
   }
   get(input: unknown, s = this.read()) {
     const id = taskID.parse(input)
@@ -150,7 +201,7 @@ export class Rooms {
     }
     return found.room
   }
-  save(input: unknown) {
+  save(input: unknown, switched?: (id: string) => boolean) {
     const { room, activate } = z
       .strictObject({ room: savedRoom, activate: z.boolean() })
       .parse(input)
@@ -158,6 +209,9 @@ export class Rooms {
     if (room.self !== self || !room.directory.entries.some((e) => e.device === self)) {
       throw Error('本机群身份不匹配')
     }
+    // 迁移状态仅由主进程读取。先核实再写 v1，不能先落盘旧授权再清空。
+    const policy = groupAccess(room.directory)
+    const managed = !!policy || switched?.(room.id)
     const s = this.read()
     const peers = room.directory.entries.map((e) => e.device).filter((device) => device !== self)
     const previous = s.rooms.find((r) => r.room.id === room.id)
@@ -169,15 +223,26 @@ export class Rooms {
         old.signer !== room.signer ||
         old.privateKey !== room.privateKey ||
         old.ownerKey !== room.ownerKey ||
+        (JSON.stringify(old.directory.policy) !== JSON.stringify(room.directory.policy) &&
+          !directoryAdvances(old.directory, room.directory)) ||
         !old.directory.entries.every(
           (e, i) => JSON.stringify(e) === JSON.stringify(room.directory.entries[i])
         )
       ) {
         throw Error('群身份不能替换')
       }
+      if (policy && (!previous.settings || old.directory.policy?.revision !== policy.revision)) {
+        if (!previous.settings) {
+          previous.settings = { folder: this.folder(previous.path), revision: 1 }
+        }
+        previous.settings.revision = nextRevision()
+      }
       previous.room = room
-      // 只为通过入群验证的成员补充只读权限，不扩大本机 Codex 的授权范围。
-      if (previous.allow?.autoRead) {
+      if (managed && previous.allow) {
+        // 回退期间旧版可能另设了授权。保留目录偏好，不导入或保留旧名单。
+        previous.workdir = previous.allow.local?.path ?? previous.workdir
+        delete previous.allow
+      } else if (previous.allow?.autoRead) {
         previous.allow.devices = peers
       }
     } else {
@@ -189,7 +254,8 @@ export class Rooms {
       s.rooms.push({
         room,
         path,
-        allow: { autoRead: true, devices: peers, folder: this.folder(path) },
+        settings: policy ? { folder: this.folder(path), revision: nextRevision() } : undefined,
+        allow: managed ? undefined : { autoRead: true, devices: peers, folder: this.folder(path) },
       })
     }
     if (activate) {
@@ -220,12 +286,64 @@ export class Rooms {
     this.folder(path)
     return { key: card.project, path }
   }
+  setWorkspace(id: string, path: string, selected?: string, dshFingerprint?: string) {
+    const s = this.read()
+    const room = this.get(id, s)
+    const row = s.rooms.find((r) => r.room.id === id)!
+    if (
+      !row.settings ||
+      (dshFingerprint && groupAccess(room.directory)?.kind !== 'personal') ||
+      (path !== selected && path !== row.workdir && path !== row.path)
+    ) {
+      throw new GrantError('project')
+    }
+    const folder = this.folder(path)
+    const previous = row.workdir ? row.settings.workFolder : row.settings.folder
+    if (path === (row.workdir ?? row.path) && folder !== previous && path !== selected) {
+      throw new GrantError('project')
+    }
+    if (
+      row.workdir === path &&
+      folder === previous &&
+      row.settings.dshFingerprint === dshFingerprint
+    ) {
+      return this.list(s)
+    }
+    row.settings.workFolder = folder
+    row.workdir = path
+    row.settings.dshFingerprint = dshFingerprint
+    row.settings.revision = nextRevision()
+    return this.commit(s)
+  }
+  setTools(id: string, revision: number, tools?: McpGrant) {
+    const s = this.read()
+    const room = this.get(id, s)
+    const settings = s.rooms.find((r) => r.room.id === id)!.settings
+    if (
+      !settings ||
+      settings.revision !== revision ||
+      (tools && groupAccess(room.directory)?.mode !== 'read')
+    ) {
+      throw Error('群权限已变化，请刷新')
+    }
+    settings.mcp = tools ? mcpGrant.parse(tools) : undefined
+    settings.revision = nextRevision()
+    this.commit(s)
+  }
   allow(input: unknown, selected?: string, dshFingerprint?: string) {
     const { id, devices, local, workdir, autoRead } = grantInput.parse(input)
     const s = this.read()
     const row = s.rooms.find((r) => r.room.id === id)
-    if (!row || !this.list(s).some((c) => c.id === id)) {
+    if (!row || groupAccess(row.room.directory) || !this.list(s).some((c) => c.id === id)) {
       throw new GrantError('room')
+    }
+    if (
+      !groupPermits(
+        legacyLimit(row.room.directory),
+        local?.devices.length ? 'local' : autoRead || devices.length ? 'groupRead' : 'off'
+      )
+    ) {
+      throw new GrantError('limit')
     }
     if (
       (autoRead &&
@@ -301,6 +419,28 @@ export class Rooms {
       grant.dshFingerprint,
     ])
   }
+  // 仅在新版授权已复核且已登记请求后调用。两个执行路径共用原有的消息限额。
+  reserveAgent(roomId: string, device: string, id: string) {
+    const s = this.read()
+    const room = this.get(roomId, s)
+    if (device === room.self || !room.directory.entries.some((e) => e.device === device)) {
+      throw Error('未获本项目授权')
+    }
+    this.reserve(s, roomId, device, id)
+  }
+  private reserve(s: Store, roomId: string, device: string, id: string) {
+    const row = s.rooms.find((r) => r.room.id === roomId)!
+    const now = Date.now()
+    const seen = row.seen ?? []
+    if (seen.some((r) => r.id === id && r.device === device)) {
+      throw Error('重复消息，未执行')
+    }
+    if (seen.filter((r) => r.at > now - 60000).length >= 8) {
+      throw Error('自动处理过于频繁')
+    }
+    row.seen = [...seen.slice(-1023), { device, id, at: now }]
+    this.commit(s)
+  }
   check(
     request: Pick<AutoInput, 'room' | 'project' | 'device'> & Partial<AutoInput>,
     reserve = false,
@@ -309,6 +449,44 @@ export class Rooms {
     const s = this.read()
     const room = this.get(request.room, s)
     const row = s.rooms.find((r) => r.room.id === room.id)!
+    const access = groupAccess(room.directory)
+    if (access) {
+      const settings = row.settings
+      const personal = access.kind === 'personal'
+      const local = access.mode === 'local'
+      const root = local && row.workdir ? row.workdir : row.path
+      const folder = local && row.workdir ? settings?.workFolder : settings?.folder
+      const dshFingerprint = local ? settings?.dshFingerprint : undefined
+      if (
+        !settings ||
+        access.mode === 'off' ||
+        request.project !== room.project ||
+        (personal
+          ? !room.ownerKey || room.directory.entries.length !== 1 || room.self !== request.device
+          : local ||
+            request.device === room.self ||
+            !room.directory.entries.some((e) => e.device === request.device)) ||
+        (request.agentRevision !== undefined && settings.revision !== request.agentRevision) ||
+        folder !== this.folder(root) ||
+        (!codexEnabled && !dshFingerprint)
+      ) {
+        throw Error('群权限或工作目录已变化')
+      }
+      if (reserve) {
+        if (!request.id || request.agentRevision !== settings.revision) {
+          throw Error('消息缺少群权限版本')
+        }
+        this.reserve(s, room.id, request.device, request.id)
+      }
+      return {
+        root,
+        local,
+        dshFingerprint,
+        revision: settings.revision,
+        personal,
+        mcp: local ? undefined : mcpGrant.safeParse(settings.mcp).data,
+      }
+    }
     if (
       request.project !== room.project ||
       request.device === room.self ||
@@ -320,6 +498,9 @@ export class Rooms {
     }
     const work = row.allow.local
     const local = !!work?.devices.includes(request.device)
+    if (!groupPermits(legacyLimit(room.directory), local ? 'local' : 'groupRead')) {
+      throw Error('超出群主设置的权限上限')
+    }
     if (local && work && work.folder !== this.folder(work.path)) {
       throw Error('本机工作目录已变更')
     }
@@ -330,16 +511,7 @@ export class Rooms {
       if (!request.id) {
         throw Error('缺少消息编号')
       }
-      const now = Date.now()
-      const seen = row.seen ?? []
-      if (seen.some((r) => r.id === request.id && r.device === request.device)) {
-        throw Error('重复消息，未执行')
-      }
-      if (seen.filter((r) => r.at > now - 60000).length >= 8) {
-        throw Error('自动处理过于频繁')
-      }
-      row.seen = [...seen.slice(-1023), { device: request.device, id: request.id, at: now }]
-      this.commit(s)
+      this.reserve(s, room.id, request.device, request.id)
     }
     if (work?.dsh?.includes(request.device)) {
       if (!local || !work.dshFingerprint) {

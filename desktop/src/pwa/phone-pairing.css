@@ -216,6 +216,11 @@
   color: var(--ink);
   padding: 5px 9px;
 }
+.ph-device-access small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+}
 .ph-remote {
   padding-top: 5px;
 }
@@ -237,10 +242,31 @@
   padding: 8px 12px 8px 34px;
   font-size: 13px;
 }
-.ph-count {
+.ph-count,
+.ph-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   min-height: 37px;
   font-size: 13px;
   color: var(--muted);
+}
+.ph-count > span,
+.ph-batch > span {
+  margin-right: auto;
+}
+.ph-body .ph-batch button,
+.ph-body .ph-count button {
+  font-size: 12px;
+  padding: 5px 7px;
+}
+.ph-body .ph-batch button {
+  color: var(--ink);
+  background: var(--soft);
+}
+.ph-body .ph-batch button:hover:enabled {
+  background: var(--border);
 }
 .ph-workspaces,
 .ph-changes {
@@ -277,6 +303,17 @@
 .ph-workspaces input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+.ph-remote .ph-reuse-note {
+  margin: 8px 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.ph-workspaces:has(+ .ph-reuse-note) {
+  max-height: clamp(112px, 88dvh - 400px, 270px);
+}
+.ph-batch + .ph-workspaces {
+  max-height: clamp(86px, 88dvh - 439px, 240px);
 }
 .ph-workspace-name {
   display: block;
@@ -402,4 +439,17 @@
 }
 .ph-offline button.primary {
   margin-bottom: 10px;
+}
+.ph-publish {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 13px;
+  margin: 12px 0 4px;
+}
+.ph-publish small {
+  display: block;
+  color: var(--muted);
+  margin-top: 4px;
+  line-height: 1.5;
 }

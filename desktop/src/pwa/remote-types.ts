@@ -13,6 +13,11 @@ export type RemoteJob = {
   id: string
   project: string
   thread?: string
+  forkFromJob?: string
+  forkedFrom?: string
+  canFork?: boolean
+  queue?: 'waiting' | 'checking' | 'accepted' | 'withdrawn'
+  busyReason?: 'unsupported' | 'no_connection' | 'not_loaded'
   turn?: string
   state: 'starting' | 'running' | 'approval' | 'completed' | 'stopped' | 'failed'
   prompt: string
@@ -24,4 +29,10 @@ export type RemoteJob = {
   error?: string
   updated: number
 }
-export type RemoteState = { readable?: string[]; remote: string[]; job?: RemoteJob; epoch: string }
+export type RemoteState = {
+  queue?: string[]
+  readable?: string[]
+  remote: string[]
+  job?: RemoteJob
+  epoch: string
+}

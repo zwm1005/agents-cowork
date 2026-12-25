@@ -51,6 +51,7 @@ function load(file: string) {
   return readFileSync(file, 'utf8')
 }
 export class DispatchHost {
+  assist?: (payload: unknown, signal: AbortSignal) => Promise<unknown>
   private server?: Server
   private socketDir?: string
   private block: string
@@ -106,7 +107,22 @@ export class DispatchHost {
       enabled_tools: [...previous.enabled_tools, 'tandem_progress'],
       tools: { ...previous.tools, tandem_progress: { approval_mode: 'approve' } },
     }
-    this.block = format(current)
+    this.legacy.push(format(current))
+    const rename = (key: string) => key.replace(/^tandem_/, 'cowork_')
+    const modern = {
+      ...current,
+      enabled_tools: [
+        ...current.enabled_tools.map(rename),
+        'cowork_agents',
+        'cowork_delegate',
+        'cowork_delegation',
+      ],
+      tools: {
+        ...Object.fromEntries(Object.entries(current.tools).map(([k, v]) => [rename(k), v])),
+        cowork_delegate: { approval_mode: 'prompt' },
+      },
+    }
+    this.block = format(modern).replaceAll('mcp_servers.tandem_dispatch', 'mcp_servers.cowork')
     // 迁移应用目录时，必须是同一个本机端点及未修改过的完整配置块。
     this.previousInstall = (command) => {
       const windowsApp = (path: string) =>
@@ -114,19 +130,27 @@ export class DispatchHost {
         ['Tandem Desk.exe', 'Agents CoWork.exe'].includes(win32.basename(path))
       if (windowsApp(executable) && windowsApp(command)) {
         const resource = win32.join(win32.dirname(command), 'resources', 'dispatch-mcp.cjs')
-        return [server, spec, group, previous, current].map((config) =>
-          format({ ...config, command, args: [resource, endpoint] })
+        return [server, spec, group, previous, current, modern].map((config) =>
+          format({ ...config, command, args: [resource, endpoint] }).replaceAll(
+            'mcp_servers.tandem_dispatch',
+            config === modern ? 'mcp_servers.cowork' : 'mcp_servers.tandem_dispatch'
+          )
         )
       }
       const macApp = (path: string) =>
         path.startsWith('/') &&
-        ['Tandem Desk', 'Agents CoWork'].some((name) => path.endsWith('.app/Contents/MacOS/' + name))
+        ['Tandem Desk', 'Agents CoWork'].some((name) =>
+          path.endsWith('.app/Contents/MacOS/' + name)
+        )
       if (!macApp(executable) || !macApp(command)) {
         return []
       }
       const resource = join(dirname(dirname(command)), 'Resources/dispatch-mcp.cjs')
-      return [previous, current].map((config) =>
-        format({ ...config, command, args: [resource, endpoint] })
+      return [previous, current, modern].map((config) =>
+        format({ ...config, command, args: [resource, endpoint] }).replaceAll(
+          'mcp_servers.tandem_dispatch',
+          config === modern ? 'mcp_servers.cowork' : 'mcp_servers.tandem_dispatch'
+        )
       )
     }
   }
@@ -167,10 +191,13 @@ export class DispatchHost {
   private inspect(source: string) {
     const config = parse(source)
     const servers = config.mcp_servers as Record<string, unknown> | undefined
-    const hasEntry =
-      servers && typeof servers === 'object' && Object.hasOwn(servers, 'tandem_dispatch')
+    if (servers && Object.hasOwn(servers, 'cowork') && Object.hasOwn(servers, 'tandem_dispatch')) {
+      return { mode: 'conflict' } as const
+    }
+    const namespace = servers && Object.hasOwn(servers, 'cowork') ? 'cowork' : 'tandem_dispatch'
+    const hasEntry = servers && typeof servers === 'object' && Object.hasOwn(servers, namespace)
     if (hasEntry) {
-      const entry = servers.tandem_dispatch
+      const entry = servers[namespace]
       const command = (entry as { command?: unknown })?.command
       const prior = typeof command === 'string' ? this.previousInstall(command) : []
       // 应用迁移和 Codex 插入市场表可能同时发生。写入时复用本次校验过的文本和配置块。
@@ -179,7 +206,7 @@ export class DispatchHost {
         if (!normalized) {
           continue
         }
-        const expected = (parse(block).mcp_servers as Record<string, unknown>).tandem_dispatch
+        const expected = (parse(block).mcp_servers as Record<string, unknown>)[namespace]
         if (isDeepStrictEqual(entry, expected)) {
           return {
             mode: block === this.block ? 'on' : 'upgrade',
@@ -288,7 +315,7 @@ export class DispatchHost {
     const srv = createServer(async (req, res) => {
       if (
         req.method !== 'POST' ||
-        req.url !== '/dispatch' ||
+        (req.url !== '/dispatch' && req.url !== '/assist') ||
         req.headers.authorization !== 'Bearer ' + token ||
         req.headers['content-type'] !== 'application/json'
       ) {
@@ -303,6 +330,19 @@ export class DispatchHost {
           if (raw.length > 16384) {
             throw Error()
           }
+        }
+        if (req.url === '/assist') {
+          if (!this.assist || this.server !== srv || res.destroyed) {
+            throw Error()
+          }
+          const controller = new AbortController()
+          res.on('close', () => controller.abort())
+          req.socket.setTimeout(125000)
+          const result = await this.assist(JSON.parse(raw), controller.signal)
+          if (!res.destroyed) {
+            res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(result))
+          }
+          return
         }
         const body = query.parse(JSON.parse(raw))
         if (this.server !== srv || this.pending.size >= 24 || res.destroyed) {

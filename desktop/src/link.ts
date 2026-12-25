@@ -4,7 +4,6 @@ import { z } from 'zod'
 import { partsAttribute, ResultReader, sendTask, sendResult } from './result-wire'
 import {
   type Network,
-  usesTeamRelay,
   type Session,
   type Frame,
   frame,
@@ -14,11 +13,6 @@ import {
   normalize,
   cleanID,
 } from './protocol'
-declare const __TEAM_RELAY__: Pick<Network, 'username' | 'password'> | null
-// 仅在实际使用和展示时应用团队默认值。持久化配置不保存内置凭据。
-export function withRelayDefaults(net: Network): Network {
-  return usesTeamRelay(net) && __TEAM_RELAY__ ? { ...net, ...__TEAM_RELAY__ } : net
-}
 function iceConfig(net: Network) {
   const iceServers: RTCIceServer[] = [{ urls: net.stun }]
   if (net.username && net.password) {
@@ -60,18 +54,22 @@ function iceRelay({ urls, username, credential }: Relay): RTCIceServer {
   return { urls, username, credential }
 }
 
-export async function probeRelay(net: Network) {
+export type RelayProbe = {
+  status: 'available' | 'unconfigured' | 'failed'
+  message: string
+}
+export async function probeRelay(net: Network): Promise<RelayProbe> {
   let servers: RTCIceServer[]
   if (net.official) {
     const result = await officialRelay()
     if ('error' in result) {
-      return result.error
+      return { status: 'failed', message: result.error }
     }
     servers = [iceRelay(result.relay)]
   } else {
-    servers = iceConfig(withRelayDefaults(net)).slice(1)
+    servers = iceConfig(net).slice(1)
     if (!servers.length) {
-      return '未配置中继'
+      return { status: 'unconfigured', message: '未配置中继' }
     }
   }
   let pc: RTCPeerConnection | undefined
@@ -91,14 +89,19 @@ export async function probeRelay(net: Network) {
       }
     })
     await probe.setLocalDescription(await probe.createOffer())
-    return (await found) ? '已取得中继地址' : '未取得中继地址，请检查网络和中继配置'
+    return (await found)
+      ? { status: 'available', message: '已取得中继地址' }
+      : { status: 'failed', message: '未取得中继地址，请检查网络和中继配置' }
   } catch {
-    return '中继探测失败'
+    return { status: 'failed', message: '中继探测失败' }
   } finally {
     clearTimeout(timer)
     pc?.close()
   }
 }
+const liveAttribute = 'a=x-acw-public-state:1'
+const portraitAttribute = 'a=x-acw-agent-icons:1'
+const forumAttribute = 'a=x-acw-public-qa:1'
 const activityAttribute = 'a=x-cowork-activity:1'
 const followAttribute = 'a=x-cowork-followup:1'
 const profileAttribute = 'a=x-tandem-profile:1'
@@ -151,6 +154,9 @@ export class Link {
   private connected = false
   private supportsReceipts = false
   private supportsParts = false
+  supportsPortrait = false
+  supportsPublicState = false
+  supportsForum = false
   supportsProfile = false
   supportsFollow = false
   private supportsActivity = false
@@ -169,7 +175,7 @@ export class Link {
     private onMessage: (e: Frame) => void,
     private groupAlias?: string
   ) {
-    this.net = withRelayDefaults(net)
+    this.net = net
   }
   private update(phase: Session['phase'], info: string, extra: Partial<Session> = {}) {
     if (this.closed) {
@@ -448,13 +454,28 @@ export class Link {
     const rest = this.supportsFollow ? stripped.slice(0, -follow.length) : stripped
     const activity = activityAttribute + '\r\n'
     this.supportsActivity = rest.endsWith(activity)
-    return this.supportsActivity ? rest.slice(0, -activity.length) : rest
+    const tail = this.supportsActivity ? rest.slice(0, -activity.length) : rest
+    const forum = forumAttribute + '\r\n'
+    this.supportsForum = tail.endsWith(forum)
+    const raw = this.supportsForum ? tail.slice(0, -forum.length) : tail
+    const portrait = portraitAttribute + '\r\n'
+    this.supportsPortrait = raw.endsWith(portrait)
+    const remain = this.supportsPortrait ? raw.slice(0, -portrait.length) : raw
+    const live = liveAttribute + '\r\n'
+    this.supportsPublicState = remain.endsWith(live)
+    return this.supportsPublicState ? remain.slice(0, -live.length) : remain
   }
   private async announce(kind: 'offer' | 'answer') {
     const sdp = this.pc!.localDescription!.sdp.trimEnd() + '\r\n'
     await this.emit(
       kind,
       sdp +
+        liveAttribute +
+        '\r\n' +
+        portraitAttribute +
+        '\r\n' +
+        forumAttribute +
+        '\r\n' +
         activityAttribute +
         '\r\n' +
         followAttribute +
@@ -626,7 +647,7 @@ export class Link {
       this.close('本机已取得 TURN 中继地址，双方数据通道仍未连通')
     }
   }
-  async route(detail = false) {
+  async routeInfo(): Promise<{ kind: 'direct' | 'relay' | 'unknown'; rttMs?: number }> {
     try {
       const stats = await this.pc!.getStats()
       const reports = Array.from(stats.values())
@@ -635,22 +656,24 @@ export class Link {
         ? stats.get(transport.selectedCandidatePairId)
         : reports.find((r) => r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded')
       if (!pair) {
-        return 'WebRTC'
+        return { kind: 'unknown' }
       }
       const kinds = [
         stats.get(pair.localCandidateId)?.candidateType,
         stats.get(pair.remoteCandidateId)?.candidateType,
       ]
-      const name = kinds.includes('relay')
-        ? 'TURN 中继'
-        : kinds.every(Boolean)
-          ? 'WebRTC 直连'
-          : 'WebRTC'
-      return detail && Number.isFinite(pair.currentRoundTripTime)
-        ? name + ' · ' + Math.round(pair.currentRoundTripTime * 1000) + ' ms'
-        : name
+      return {
+        kind: kinds.includes('relay')
+          ? 'relay'
+          : kinds.every((type) => ['host', 'srflx', 'prflx'].includes(type))
+            ? 'direct'
+            : 'unknown',
+        rttMs: Number.isFinite(pair.currentRoundTripTime)
+          ? Math.round(pair.currentRoundTripTime * 1000)
+          : undefined,
+      }
     } catch {
-      return 'WebRTC'
+      return { kind: 'unknown' }
     }
   }
   private attach(dc: RTCDataChannel) {
@@ -716,9 +739,10 @@ export class Link {
           this.client?.stop()
           this.secret = undefined
           this.update('ready', '会话已连接', { device: m.device, route: 'WebRTC' })
-          void this.route().then((route) =>
+          void this.routeInfo().then(({ kind }) => {
+            const route = { direct: 'WebRTC 直连', relay: 'TURN 中继', unknown: 'WebRTC' }[kind]
             this.update('ready', '会话已连接', { device: m.device, route })
-          )
+          })
           return
         }
         if (!this.connected || m.type === 'intro') {

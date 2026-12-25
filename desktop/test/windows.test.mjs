@@ -96,7 +96,7 @@ test('Windows · 迁移旧版 MCP 路径，保留手动配置', async (t) => {
   assert.equal(recent.info().mode, 'upgrade')
   assert.equal((await recent.change(true)).mode, 'on')
   assert.equal(
-    parse(readFileSync(file, 'utf8')).mcp_servers.tandem_dispatch.command,
+    parse(readFileSync(file, 'utf8')).mcp_servers.cowork.command,
     'D:\\程序\\Agents CoWork\\Agents CoWork.exe'
   )
   assert(readFileSync(file, 'utf8').endsWith(markets))

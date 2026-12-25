@@ -20,7 +20,14 @@ export function resultState(text: string, outcome?: import('./tasks/model').Outc
     ? { intent: 'unclear' as const }
     : { intent: 'task' as const, accepted: true }
 }
-export type Grant = { root: string; local: boolean; dshFingerprint?: string }
+export type Grant = {
+  revision?: number
+  personal?: boolean
+  mcp?: import('./agents/mcp-grant').McpGrant
+  root: string
+  local: boolean
+  dshFingerprint?: string
+}
 export type Exchange = { question: string; reply: string }
 export type Conversation = {
   turns: Exchange[]

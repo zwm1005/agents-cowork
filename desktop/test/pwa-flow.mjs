@@ -16,10 +16,10 @@ import { createServer } from 'node:http'
 import { createServer as socket } from 'node:net'
 import { join, resolve } from 'node:path'
 import { build } from 'esbuild'
-import { chromium, _electron } from 'playwright-core'
+import { chromium, webkit, _electron } from 'playwright-core'
 import { tmpdir } from 'node:os'
 import { dshModel } from './dsh-model.mjs'
-import { binary, localModel } from './pwa-model.mjs'
+import { binary, localModel, desktop } from './pwa-model.mjs'
 
 async function setup(root) {
   const entry = join(root, 'fixture.cjs')
@@ -221,7 +221,10 @@ async function openPhone(t, beforeResponse, withDsh = false, useSystemProxy = fa
   cleanup.push(() => desk.close())
   const mac = await desk.firstWindow()
   mac.setDefaultTimeout(20000)
-  const browser = await chromium.launch({ channel: 'chrome' })
+  const browser =
+    process.env.COWORK_TEST_WEBKIT === '1'
+      ? await webkit.launch()
+      : await chromium.launch({ channel: 'chrome' })
   cleanup.push(() => browser.close())
   const page = await browser.newPage({
     viewport: { width: 393, height: 852 },
@@ -284,6 +287,8 @@ async function openPhone(t, beforeResponse, withDsh = false, useSystemProxy = fa
     send,
     requests,
     cwd,
+    home,
+    projectId: projects[0].id,
     delayed: () => delayedLookups,
   }
 }
@@ -304,6 +309,14 @@ test(
     assert.ok(await button(page, '引导').isDisabled())
     assert.equal(await page.locator('.task-speaker [role=status]').textContent(), '等待审批')
     assert.equal(await page.locator('header [aria-label=停止任务]').count(), 1)
+    await page.setViewportSize({width:320,height:430})
+    await editor.focus()
+    await page.waitForFunction(()=>{
+      const h=document.querySelector('.conversation header')?.getBoundingClientRect()
+      const list=document.querySelector('.conversation .scroll.chat')?.getBoundingClientRect()
+      return h&&list&&h.bottom<=list.top+1&&h.top>=-1&&list.height>0&&h.right<=innerWidth+1
+    },undefined,{timeout:3000})
+    await page.setViewportSize({width:393,height:852})
     assert.ok(delayed() > 1)
     assert.equal(await page.getByText(/电脑已重新连接或授权已变更/).count(), 0)
     assert.equal(requests.length, 1)
@@ -342,6 +355,55 @@ test(
     await page.getByText('任务已停止').first().waitFor()
     assert.equal(await editor.inputValue(), '中止也要保留这句话')
     assert.equal(existsSync(join(cwd, 'denied.txt')), false)
+  }
+)
+
+test(
+  '手机全流程 · 桌面持有空闲会话时保留原文，显式分支继承历史，原会话不重复执行',
+  { timeout: 85000 },
+  async (t) => {
+    const { home, cwd, projectId, page, button, tap, send, requests } = await openPhone(t)
+    const editor = page.getByLabel('发给 Codex')
+    await send('第一条消息')
+    await tap('查看并审批')
+    await tap('拒绝')
+    await page.getByText('第一轮样例已写入').first().waitFor()
+    await button(page, '发送').waitFor()
+    const { call, close } = await desktop(home, cwd)
+    try {
+      const { data } = await call('thread/list', { projectId, archived: false, limit: 10 })
+      assert.equal(data.length, 1)
+      const threadId = data[0].id
+      const original = await call('thread/resume', { threadId, cwd, runtimeWorkspaceRoots: [cwd] })
+      assert.equal(original.thread.status.type, 'idle')
+      await editor.fill('手机继续检查同一个项目')
+      await tap('发送')
+      await button(page, '带上下文继续').waitFor()
+      await page.getByText(/未找到可接入的 Codex 共享连接/).waitFor()
+      assert.equal(requests.length, 2)
+      assert.equal(await editor.inputValue(), '手机继续检查同一个项目')
+      await editor.fill('留给原会话的下一条消息')
+      await tap('带上下文继续')
+      await button(page, '查看并审批').waitFor()
+      await tap('查看并审批')
+      await tap('拒绝')
+      await page.getByText('第二轮已取消本次命令').first().waitFor()
+      assert.equal(requests.length, 4)
+      assert.match(JSON.stringify(requests[2].input), /第一条消息/)
+      assert.equal(JSON.stringify(requests[2].input).split('手机继续检查同一个项目').length, 2)
+      const updated = await call('thread/list', { projectId, archived: false, limit: 10 })
+      assert.equal(updated.data.length, 2)
+      const branch = updated.data.find((row) => row.id !== threadId)
+      // 列表的摘要可能省略 forkedFromId，用会话详情核对来源。
+      const details = await call('thread/read', { threadId: branch.id, includeTurns: false })
+      assert.equal(details.thread.forkedFromId, threadId)
+      assert.equal((await call('thread/turns/list', { threadId, limit: 5 })).data.length, 1)
+      await tap('返回原会话')
+      await page.getByText('第一轮样例已写入').first().waitFor()
+      assert.equal(await editor.inputValue(), '留给原会话的下一条消息')
+    } finally {
+      await close()
+    }
   }
 )
 

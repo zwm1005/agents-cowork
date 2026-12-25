@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { build } from 'esbuild'
-import { chromium } from 'playwright-core'
+import { chromium, webkit } from 'playwright-core'
 import WebSocket from 'ws'
 
 test('多人同站配对、登录回跳、旧版设备迁移和跨账号撤权隔离', { timeout: 45000 }, async (t) => {
@@ -145,7 +145,10 @@ asyncio.run(main())
   ;[url, tunnel] = (await once(child.stdout, 'data'))[0].toString().trim().split(' ')
   const routeA = await a.register()
   await b.register()
-  const browser = await chromium.launch({ channel: 'chrome' })
+  const browser =
+    process.env.COWORK_TEST_WEBKIT === '1'
+      ? await webkit.launch()
+      : await chromium.launch({ channel: 'chrome' })
   t.after(() => browser.close())
   async function phone() {
     const page = await browser.newPage({

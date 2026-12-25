@@ -4,8 +4,9 @@ import { createServer } from 'node:net'
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { once } from 'node:events'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { _electron } from 'playwright-core'
+import { checkDialogButton, dragRegion } from './dialog-controls.mjs'
 
 test(
   '手机配对 · 侧栏和菜单可访问，执行权限需按设备和工作区核对，解绑需确认',
@@ -16,6 +17,7 @@ test(
     mkdirSync(dir, { mode: 0o700 })
     const state = { projects: 51, pending: [], devices: [] }
     let invitations = 0
+    let refreshes = 0
     const server = createServer((c) => {
       c.on('error', () => {})
       c.once('data', (d) => {
@@ -32,15 +34,38 @@ test(
           return
         }
         if (action === 'list') {
+          if (value === true) {
+            refreshes++
+          }
           c.end(JSON.stringify(state) + '\n')
           return
         }
         assert.equal(action, 'review')
-        if (value.action === 'remote') {
+        if (value.action === 'share') {
+          const target = state.devices[0]
+          assert.equal(value.token, state.shareToken)
+          assert.equal(value.pairing, target.pairing)
+          assert.deepEqual(value.previous, state.defaultRead)
+          assert.deepEqual(value.remote, target.remote)
+          target.read = value.read
+        } else if (value.action === 'posting') {
+          const target = state.devices[0]
+          assert.equal(value.pairing, target.pairing)
+          assert.equal(value.boundAt, target.boundAt)
+          assert.equal(value.previous, target.posting)
+          target.posting = value.allow ? randomUUID() : undefined
+        } else if (value.action === 'remote') {
           const target = state.devices.find((row) => row.id === value.id)
           assert.equal(value.boundAt, target.boundAt)
           assert.deepEqual(value.previous, target.remote ?? [])
+          assert.equal(value.previousShared, undefined)
+          assert.equal(value.shared, undefined)
           target.remote = value.remote
+        } else if (value.action === 'dsh') {
+          const target = state.devices.find((row) => row.id === value.id)
+          assert.equal(value.boundAt, target.boundAt)
+          assert.deepEqual(value.previous, target.dsh ?? { read: [], remote: [] })
+          target.dsh = value.next
         } else if (value.action === 'revoke') {
           assert.equal(value.id, state.devices[0].id)
           assert.equal(value.boundAt, state.devices[0].boundAt)
@@ -93,6 +118,7 @@ test(
         await page.screenshot({ path: 'test-output/phone-' + name + '.png' })
       }
     }
+    await page.getByRole('button', { name: '手机与权限' }).click()
     await page.locator('#phone-pairing').click()
     await modal.getByText('这台电脑尚未配置手机访问').waitFor()
     server.listen(join(dir, 'admin.sock'))
@@ -161,10 +187,24 @@ test(
     const option = (name) => editor.getByRole('button', { name, exact: true })
     await button('管理执行权限').click()
     await editor.getByText(/暂时无法读取/).waitFor()
+    assert.equal(await option('全选').isDisabled(), true)
     assert.equal(await option('核对权限').isDisabled(), true)
     await page.keyboard.press('Escape')
     await modal.waitFor()
     const device = state.devices[0]
+    const post = modal.getByRole('checkbox', { name: /允许手机发群消息/ })
+    assert.equal(await post.count(), 0)
+    state.postingAvailable = true
+    device.pairing = randomUUID()
+    await post.waitFor()
+    assert.equal(await post.isChecked(), false)
+    await post.click()
+    await modal.getByText(/已允许这台手机发群消息/).waitFor()
+    assert.ok(device.posting)
+    assert.equal(device.remote, undefined)
+    await post.click()
+    await modal.getByText(/已关闭群消息发送权限/).waitFor()
+    assert.equal(device.posting, undefined)
     const first = { fingerprint: 'f'.repeat(64), name: '工作台', directoryHint: 'sample/desktop' }
     const second = { fingerprint: 'e'.repeat(64), name: '工作台', directoryHint: 'sample/mobile' }
     const rows = Array.from({ length: 200 }, (_, i) => ({
@@ -172,6 +212,7 @@ test(
       name: '研发项目 ' + (i + 1),
       directoryHint: 'project/demo-' + (i + 1),
     }))
+    state.desktopReuse = 'detected'
     state.workspaces = [first, second, ...rows]
     state.projects = state.workspaces.length
     assert(JSON.stringify(state).length > 16384)
@@ -189,19 +230,65 @@ test(
       { ...grant, previous: undefined },
       { ...grant, boundAt: undefined },
       { ...grant, grantAll: true },
+      { ...grant, shared: [first.fingerprint] },
+      { ...grant, previousShared: [], shared: [second.fingerprint] },
+      { ...grant, previousShared: [first.fingerprint], shared: [] },
+      { ...grant, previousShared: [], shared: [first.fingerprint, first.fingerprint] },
     ]) {
       await assert.rejects(page.evaluate((input) => window.desk.phoneDecision(input), invalid))
     }
     await page.setViewportSize({ width: 840, height: 630 })
     await button('管理执行权限').click()
+    await checkDialogButton(page, '返回手机配对')
+    await checkDialogButton(page, '关闭手机配对')
+    await option('返回手机配对').click()
+    await button('管理执行权限').click()
     const selected = editor.locator('input[type="checkbox"]:checked')
     assert.equal(await selected.count(), 0)
     const search = editor.getByRole('searchbox')
+    await option('全选').click()
+    assert.equal(await selected.count(), 202)
+    const extra = { ...second, name: '新项目', fingerprint: 'd'.repeat(64) }
+    state.workspaces.push(extra)
+    await editor.getByRole('checkbox', { name: /新项目/ }).waitFor()
+    assert.equal(await selected.count(), 202)
+    await option('取消全选').click()
+    await option('全选').click()
+    state.workspaces.pop()
+    await editor.getByText(/部分工作区已不可用/).waitFor()
+    assert.equal(await option('核对权限').isDisabled(), true)
+    await option('取消全选').click()
+    assert.equal(await selected.count(), 0)
+    await search.fill('研发项目')
+    await option('全选搜索结果').click()
+    assert.equal(await selected.count(), 200)
+    await search.fill('demo-100')
+    await option('取消选择搜索结果').click()
+    await search.fill('')
+    assert.equal(await selected.count(), 199)
+    await option('取消全选').click()
+    assert.equal(await option('核对权限').isDisabled(), true)
+    assert.equal(device.remote, undefined)
+    const normal = state.workspaces
+    state.workspaces = Array.from({ length: 1025 }, (_, i) => ({
+      fingerprint: i.toString(16).padStart(64, '0'),
+      name: '范围测试 ' + i,
+      directoryHint: 'sample/' + i,
+    }))
+    await editor.getByRole('checkbox', { name: /范围测试 1024/ }).waitFor()
+    await option('全选').click()
+    await editor.getByText(/最多授权 1024/).waitFor()
+    assert.equal(await option('核对权限').isDisabled(), true)
+    await option('取消全选').click()
+    state.workspaces = normal
     await search.fill('DESKTOP')
     await editor.getByRole('checkbox', { name: /desktop/ }).check()
     await search.fill('工作台')
     await editor.getByRole('checkbox', { name: /mobile/ }).check()
     assert.equal(await selected.count(), 2)
+    const share = editor.getByRole('checkbox', { name: '复用桌面会话' })
+    assert.equal(await share.count(), 0)
+    await editor.getByText(/自动尝试复用/).waitFor()
     await shot('workspaces')
     assert(
       await editor.evaluate(
@@ -210,6 +297,7 @@ test(
     )
     await option('核对权限').click()
     await editor.getByText(/运行命令/).waitFor()
+    await editor.getByText(/手机和电脑都能审批/).waitFor()
     await editor.getByText(first.directoryHint).waitFor()
     await editor.getByText(second.directoryHint).waitFor()
     await shot('review')
@@ -222,9 +310,17 @@ test(
     assert.deepEqual(device.remote, [first.fingerprint, second.fingerprint])
     await modal.getByText(/可执行与审批 · 2 个工作区/).waitFor()
     await shot('remote')
+    // 旧的共享名单不再影响界面。当前服务没有可用连接时仅提示状态。
+    state.desktopReuse = 'unavailable'
+    device.shared = [second.fingerprint]
     await button('管理执行权限').click()
+    await search.fill('mobile')
+    await editor.getByText(/当前未检测到可接入/).waitFor()
+    assert.equal(await share.count(), 0)
+    assert.equal(await option('核对权限').isDisabled(), true)
     await editor.getByRole('checkbox', { name: /mobile/ }).uncheck()
     await option('核对权限').click()
+    await editor.getByText(/恢复只读/).waitFor()
     await option('确认撤销').click()
     await modal.getByText(/可执行与审批 · 1 个工作区/).waitFor()
     assert.deepEqual(device.remote, [first.fingerprint])
@@ -245,7 +341,50 @@ test(
     await option('确认撤销').click()
     await modal.getByText(/已撤销这台手机的全部执行权限/).waitFor()
     assert.deepEqual(device.remote, [])
+    state.dshStatus = 'ready'
+    state.dshWorkspaces = [first, second, rows[0]]
+    state.projects = 0
+    await button('管理执行权限').click()
+    await option('DeepSeek Harness').click()
+    await option('全部设为仅查看').click()
+    await editor.getByText('共享 3 个工作区 · 可执行 0 个').waitFor()
+    await search.fill('工作台')
+    await option('搜索结果设为可执行').click()
+    await editor.getByText('共享 3 个工作区 · 可执行 2 个').waitFor()
+    await shot('batch-dsh')
+    assert.equal(await editor.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true)
+    await search.fill('desktop')
+    await option('搜索结果设为不共享').click()
+    await editor.getByText('共享 2 个工作区 · 可执行 1 个').waitFor()
+    await option('核对权限').click()
+    assert.equal(device.dsh, undefined)
+    await editor.getByText('不共享 → 可执行').waitFor()
+    await editor.getByText('不共享 → 仅查看').waitFor()
+    await option('确认授权').click()
+    await modal.getByText(/已更新 DeepSeek Harness 权限/).waitFor()
+    assert.deepEqual(device.dsh, {
+      read: [second.fingerprint, rows[0].fingerprint],
+      remote: [second.fingerprint],
+    })
+    assert.deepEqual(device.remote, [])
     assert.equal(state.devices.length, 1)
+    state.defaultRead = [first.fingerprint]
+    state.candidates = [first, second]
+    state.shareToken = randomUUID()
+    await button('刷新工作区共享范围').click()
+    const sharing = page.getByRole('dialog', { name: '刷新工作区共享范围' })
+    const newShare = sharing.getByRole('checkbox', { name: /mobile/ })
+    await newShare.waitFor()
+    assert.equal(refreshes, 1)
+    assert.equal(await newShare.isChecked(), false)
+    await newShare.check()
+    await sharing.getByText('核对共享范围', { exact: true }).click()
+    assert.equal(device.read, undefined)
+    await sharing.getByText('确认共享', { exact: true }).click()
+    await modal.getByText(/已更新这台手机的只读范围/).waitFor()
+    assert.deepEqual(device.read, [first.fingerprint, second.fingerprint])
+    assert.deepEqual(device.remote, [])
+    assert.deepEqual(device.dsh.remote, [second.fingerprint])
     await button('解除绑定').click()
     await button('取消').click()
     assert.equal(state.devices.length, 1)
@@ -258,6 +397,10 @@ test(
     await modal.getByText('已取消本次配对。').waitFor()
     assert.equal(state.pending.length, 0)
     await button('关闭手机配对').click()
+    await modal.waitFor({ state: 'hidden' })
+    assert.equal(await page.locator('main > header').evaluate(dragRegion), 'drag')
+    await page.locator('#phone-pairing').waitFor()
+    await page.getByRole('button', { name: '返回群聊' }).click()
     await page.locator('#group-open').waitFor()
     assert.deepEqual(errors, [])
   }

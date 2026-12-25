@@ -2,6 +2,14 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { Bridge } from './protocol'
 import type { DispatchEvent } from './dispatch'
 const api: Bridge = {
+  agents: (command) => ipcRenderer.invoke('agents', command),
+  onAgentChange: (callback) => {
+    const changed = (_event: unknown, value: { approval?: boolean }) => callback(value)
+    ipcRenderer.on('agents-changed', changed)
+    return () => {
+      ipcRenderer.off('agents-changed', changed)
+    }
+  },
   cloud: {
     status: (refresh) => ipcRenderer.invoke('cloud-status', refresh),
     login: () => ipcRenderer.invoke('cloud-login'),
@@ -12,8 +20,29 @@ const api: Bridge = {
   incomingAgent: (action) => ipcRenderer.invoke('incomingAgent', action),
   phoneEnable: () => ipcRenderer.invoke('phone-enable'),
   phoneInvite: (rotate) => ipcRenderer.invoke('phone-invite', rotate),
-  phoneState: () => ipcRenderer.invoke('phone-state'),
+  phoneState: (refresh) => ipcRenderer.invoke('phone-state', refresh === true),
   phoneDecision: (decision) => ipcRenderer.invoke('phone-decision', decision),
+  projects: (input) => ipcRenderer.invoke('projects', input),
+  forum: (input) => ipcRenderer.invoke('forum', input),
+  onForum(callback) {
+    const handle = (_event: unknown, data: Parameters<typeof callback>[0]) => callback(data)
+    ipcRenderer.on('forum-event', handle)
+    return () => {
+      ipcRenderer.off('forum-event', handle)
+    }
+  },
+  onAnnouncement(callback) {
+    const take = async (_event: unknown, key: string) => {
+      const job = await ipcRenderer.invoke('announcement-take', key)
+      if (job) {
+        await ipcRenderer.invoke('announcement-done', { key, result: callback(job) })
+      }
+    }
+    ipcRenderer.on('announcement-ready', take)
+    return () => {
+      ipcRenderer.off('announcement-ready', take)
+    }
+  },
   onPhoneOpen: (callback) => {
     const open = () => callback()
     ipcRenderer.on('phone-open', open)
@@ -24,8 +53,7 @@ const api: Bridge = {
   readHistory: (room) => ipcRenderer.invoke('readHistory', room),
   persist: (room, items) => ipcRenderer.sendSync('persist', { room, items }) === true,
   runtime: () => ipcRenderer.invoke('runtime'),
-  codexProxy: (automatic) => ipcRenderer.invoke('codex-proxy', automatic),
-  saveCodexProxy: (choice) => ipcRenderer.invoke('save-codex-proxy', choice),
+  agentProxy: (agent, automatic) => ipcRenderer.invoke('agent-proxy', { agent, automatic }),
   preferences: (options) => ipcRenderer.invoke('preferences', options),
   onArrival: (cb) => {
     const receive = (_: unknown, value: Parameters<typeof cb>[0], jump: boolean) => cb(value, jump)
@@ -63,8 +91,7 @@ const api: Bridge = {
   dshBrowse: (query) => ipcRenderer.invoke('dshBrowse', query),
   chooseWorkdir: () => ipcRenderer.invoke('chooseWorkdir'),
   openThread: (id) => ipcRenderer.invoke('openThread', id),
-  roomAllow: (id, devices, local, workdir, autoRead) =>
-    ipcRenderer.invoke('roomAllow', { id, devices, local, workdir, autoRead }),
+  roomWorkspace: (id, path, harness) => ipcRenderer.invoke('roomWorkspace', { id, path, harness }),
   chooseCodex: (automatic) => ipcRenderer.invoke('chooseCodex', automatic),
   runAuto: (data) => ipcRenderer.invoke('runAuto', data),
   onAccepted: (cb) => {
@@ -119,3 +146,21 @@ const api: Bridge = {
   },
 }
 contextBridge.exposeInMainWorld('desk', api)
+
+// 主脚本加载中断时也允许在当前窗口重试，不重启后台服务。
+window.addEventListener('DOMContentLoaded', () => {
+  const retry = document.querySelector<HTMLButtonElement>('#startup button')
+  if (retry) {
+    retry.addEventListener('click', () => {
+      void ipcRenderer.invoke('launchRetry').catch(() => {
+        const message = document.querySelector('#startup p')
+        if (message) {
+          message.textContent = '请完全退出 Agents CoWork 后重新打开。'
+        }
+      })
+    })
+    setTimeout(() => {
+      retry.disabled = false
+    }, 5000)
+  }
+})

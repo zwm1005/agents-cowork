@@ -134,6 +134,7 @@ export function mountWork(root, request, options = {}) {
     loading = false,
     last = '',
     analyzing = ''
+  let relabel = () => {}
   const view = node('div'),
     status = node('div', 'wk-alert')
   status.setAttribute('role', 'status')
@@ -201,6 +202,7 @@ export function mountWork(root, request, options = {}) {
     if (analyzing && analyzing !== id) {
       void options.stop(analyzing).catch(() => {})
     }
+    relabel = () => {}
     focus = id
     events = []
     edit = agent = ''
@@ -238,14 +240,15 @@ export function mountWork(root, request, options = {}) {
     field.oninput = () => drafts.set(id, field.value)
     return field
   }
-  function renderList(more) {
+  function renderList(more, searchDraft = query) {
     const box = node('div', 'wk-list')
     const field = node('input')
     field.type = 'search'
     field.placeholder = '搜索任务、问答、结论或编号'
     field.setAttribute('aria-label', field.placeholder)
     field.maxLength = 80
-    field.value = query
+    field.value = searchDraft
+    relabel = () => renderList(more, field.value)
     const search = act(searchSimple)
     field.onkeydown = (e) => {
       if (e.key === 'Enter') {
@@ -376,7 +379,8 @@ export function mountWork(root, request, options = {}) {
     }
     view.replaceChildren(box)
   }
-  function renderDetail(w, more) {
+  function renderDetail(w, more, assignment) {
+    relabel = () => renderDetail(w, more)
     const manager = board.write && (board.me === board.owner || board.me === w.author)
     const done = closed.includes(w.state)
     const base = { id: w.id, round: w.round }
@@ -409,7 +413,12 @@ export function mountWork(root, request, options = {}) {
       const choices = board.members
         .filter((m) => m.enabled)
         .map((m) => [m.device, name(m.device) + (m.online ? ' · 在线' : ' · 离线')])
-      const lead = select('负责人', [['', '选择负责人'], ...choices], '', () => {})
+      const lead = select(
+        '负责人',
+        [['', '选择负责人'], ...choices],
+        assignment?.lead || '',
+        () => {}
+      )
       const extra = node('div', 'wk-row')
       const checks = []
       for (const [d, title] of choices) {
@@ -417,12 +426,20 @@ export function mountWork(root, request, options = {}) {
         const c = node('input')
         c.type = 'checkbox'
         c.value = d
+        c.checked = assignment?.extra.includes(d) || false
         label.append(c, title)
         extra.append(label)
         checks.push(c)
       }
       const details = node('details')
       details.append(node('summary', '', '添加协作 Agent'), extra)
+      details.open = !!assignment?.open
+      relabel = () =>
+        renderDetail(w, more, {
+          lead: lead.value,
+          extra: checks.filter((c) => c.checked).map((c) => c.value),
+          open: details.open,
+        })
       team.append(
         row(
           lead,
@@ -774,6 +791,7 @@ export function mountWork(root, request, options = {}) {
     } catch (e) {
       if (v === version && !destroyed) {
         if (/无效|不可见|授权失效|重新登录/.test(e.message)) {
+          relabel = () => {}
           view.replaceChildren()
           drafts.clear()
         }
@@ -790,6 +808,17 @@ export function mountWork(root, request, options = {}) {
   return {
     show,
     refresh,
+    relabel() {
+      if (!destroyed) {
+        // 心跳不改变任务版本。换语言重画表单时沿用原进度行收到的最新状态。
+        const activity = [...view.querySelectorAll('.wk-activity')].map((el) => ({
+          id: el.dataset.run,
+          activity: statuses.get(el),
+        }))
+        relabel()
+        refreshActivity(activity)
+      }
+    },
     destroy() {
       if (analyzing && !options.keepAnalysisOnDestroy) {
         void options.stop(analyzing).catch(() => {})

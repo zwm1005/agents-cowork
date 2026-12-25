@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { _electron } from 'playwright-core'
 
 test(
-  '桌面设置 · 系统代理预填、保存和取消、手动关闭、恢复自动及 Codex 凭据保护',
+  'Agent 管理 · 桌面实例独立保存、取消、恢复自动、旧配置及凭据保护',
   { timeout: 45000 },
   async (t) => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'codex-proxy-ui-')))
@@ -26,6 +26,7 @@ test(
       JSON.stringify({ profile: { device: 'AE119823' }, mcpOptOut: true })
     )
     const file = join(home, 'phone-service', 'codex-proxy.json')
+    const dshFile = join(home, 'phone-service', 'dsh-proxy.json')
     const env = {
       ...process.env,
       DESK_TEST_HOME: home,
@@ -51,75 +52,110 @@ test(
       }, value)
     await route('PROXY 127.0.0.1:8787; DIRECT')
     const modal = page.locator('.net-modal')
-    const field = modal.locator('#codex-proxy-address')
-    const toggle = modal.getByRole('checkbox', { name: 'Codex 代理', exact: true })
-    const open = async () => {
-      await page.locator('.sidefoot .settings').filter({ hasText: '设置' }).click()
-      await field.waitFor()
-    }
+    const click = (name) => page.getByRole('button', { name, exact: true }).click()
+    await click('设置')
+    await modal.getByText('登录时启动').waitFor()
+    assert.equal(await modal.locator('.agent-proxies, .agent-manager-entry').count(), 0)
+    await click('取消')
+    await click('Agent 管理')
+    await click('AI 工具')
+    const sheet = page.locator('.am-sheet')
+    const chip = (name) => page.locator('.am-proxy-chip[aria-label^="' + name + ' 的"]')
+    const field = sheet.getByLabel('代理地址', { exact: true })
+    const mode = (name) => sheet.getByText(name, { exact: true }).click()
     const close = async (save = true) => {
-      await modal.locator(save ? '#confirm' : '.actions button:first-child').click()
-      await modal.waitFor({ state: 'hidden' })
+      await click(save ? '保存代理' : '取消')
+      await sheet.waitFor({ state: 'hidden' })
     }
     const saved = () => JSON.parse(readFileSync(file, 'utf8'))
-    await open()
-    assert.equal(await toggle.isChecked(), true)
-    assert.equal(await field.inputValue(), 'http://127.0.0.1:8787')
-    await modal.getByText('自动 · 系统代理').waitFor()
-    await close()
-    assert.equal(existsSync(file), false)
-    await open()
+    const savedDsh = () => JSON.parse(readFileSync(dshFile, 'utf8'))
+    const call = (command) => page.evaluate((cmd) => window.desk.agents(cmd), command)
+    const status = async () => (await call({ op: 'status' })).state.agents
+    const inspect = (agent = 'codex') =>
+      page.evaluate((name) => window.desk.agentProxy(name, true), agent)
+    await chip('Codex').waitFor()
+    assert.match(await chip('Codex').innerText(), /自动检测/)
+    assert.match(await chip('DeepSeek Harness').innerText(), /直连/)
+    assert.deepEqual(await inspect(), {
+      enabled: true,
+      address: 'http://127.0.0.1:8787',
+      source: 'system',
+    })
+    assert.equal((await inspect('dsh')).address, 'http://127.0.0.1:8787')
+    await assert.rejects(inspect('other'))
+    const [original, dsh] = await status()
+    const command = { op: 'setProxy', agentRef: original.agentRef, revision: original.revision }
+    assert.equal(
+      (
+        await call({
+          ...command,
+          proxy: { mode: 'manual', address: 'http://user:pass@invalid:7897' },
+        })
+      ).ok,
+      false
+    )
+    assert.equal(
+      (await call({ ...command, proxy: { mode: 'off' }, other: dsh.agentRef })).ok,
+      false
+    )
+    await chip('Codex').click()
+    await mode('手动代理')
     await field.fill('9999')
     await close(false)
     assert.equal(existsSync(file), false)
-    await open()
-    assert.equal(await field.inputValue(), 'http://127.0.0.1:8787')
+    assert.equal(existsSync(dshFile), false)
+    await chip('Codex').click()
+    await mode('手动代理')
     await field.fill('http://user:pwd@proxy.invalid:9090')
-    await modal.locator('#confirm').click()
-    await modal.getByText('请输入有效端口', { exact: false }).waitFor()
-    assert.equal(existsSync(file), false)
+    await sheet.getByRole('alert').waitFor()
+    assert.ok(await sheet.getByRole('button', { name: '保存代理' }).isDisabled())
     await field.fill('9080')
     await close()
     assert.deepEqual(saved(), { mode: 'manual', address: 'http://127.0.0.1:9080' })
-    await open()
-    await toggle.uncheck()
+    assert.equal(existsSync(dshFile), false)
+    assert.equal((await call({ ...command, proxy: { mode: 'off' } })).ok, false)
+    assert.equal((await status())[1].revision, dsh.revision)
+    await chip('DeepSeek Harness').click()
+    await mode('手动代理')
+    await field.fill('7897')
     await close()
-    assert.deepEqual(saved(), { mode: 'off', address: 'http://127.0.0.1:9080' })
+    assert.deepEqual(savedDsh(), { mode: 'manual', address: 'http://127.0.0.1:7897' })
+    await page.reload()
+    await click('Agent 管理')
+    await click('AI 工具')
+    await chip('Codex').getByText('http://127.0.0.1:9080').waitFor()
+    await chip('DeepSeek Harness').getByText('http://127.0.0.1:7897').waitFor()
+    await chip('Codex').click()
+    await mode('直连')
+    await close()
+    assert.equal(saved().mode, 'off')
     writeFileSync(join(codex, '.env'), 'HTTPS_PROXY=http://user:secret@proxy.invalid:9123\n')
-    await open()
-    assert.equal(await toggle.isChecked(), false)
-    assert.equal(await field.isDisabled(), true)
-    await modal.getByText('重新自动检测').click()
-    await modal.getByText('自动 · Codex 配置').waitFor()
-    assert.equal(await field.inputValue(), 'http://proxy.invalid:9123')
-    assert.equal(await toggle.isChecked(), true)
+    await chip('Codex').click()
+    await mode('自动检测')
+    assert.deepEqual(await inspect(), {
+      enabled: true,
+      address: 'http://proxy.invalid:9123',
+      source: 'codex',
+    })
+    assert.doesNotMatch(await sheet.innerText(), /secret/)
     await close()
     assert.deepEqual(saved(), { mode: 'auto' })
-    assert.equal(
-      JSON.stringify(await page.evaluate(() => window.desk.codexProxy())).includes('secret'),
-      false
-    )
-    await open()
-    await toggle.uncheck()
-    await close()
-    assert.deepEqual(saved(), { mode: 'off' })
-    await open()
-    assert.equal(await toggle.isChecked(), false)
-    await toggle.check()
-    await close()
-    assert.deepEqual(saved(), { mode: 'auto' })
+    assert.doesNotMatch(JSON.stringify(await status()), /secret/)
+    assert.deepEqual(savedDsh(), { mode: 'manual', address: 'http://127.0.0.1:7897' })
     rmSync(join(codex, '.env'))
     await route('DIRECT')
-    await open()
-    assert.equal(await toggle.isChecked(), false)
+    assert.equal((await inspect()).enabled, false)
     await route('SOCKS5 localhost:1080')
-    await modal.getByText('重新自动检测').click()
-    await modal.getByText('自动 · 系统代理').waitFor()
-    assert.equal(await field.inputValue(), 'socks5h://localhost:1080')
-    await route('DIRECT')
-    await modal.getByText('重新自动检测').click()
-    await modal.getByText('未检测到可用代理').waitFor()
-    assert.equal(await field.inputValue(), '')
+    assert.equal((await inspect()).address, 'socks5h://localhost:1080')
+    writeFileSync(file, '{')
+    await page.reload()
+    await click('Agent 管理')
+    await click('AI 工具')
+    await chip('Codex').getByText('待确认').waitFor()
+    await chip('Codex').click()
+    await mode('自动检测')
     await close()
+    assert.deepEqual(saved(), { mode: 'auto' })
+    assert.deepEqual(savedDsh(), { mode: 'manual', address: 'http://127.0.0.1:7897' })
   }
 )

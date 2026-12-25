@@ -33,6 +33,8 @@ export type Thread = {
   branch: string
 }
 export type Snapshot = {
+  groups?: boolean
+  posting?: boolean
   projects: Project[]
   threads: Thread[]
   partial: boolean
@@ -307,7 +309,17 @@ async function connect(session: Session, target: Destination, pair: CryptoKeyPai
     }
     if (
       result.stage &&
-      ['history', 'snapshot', 'activity', 'submit', 'steer', 'answer', 'stop'].includes(op)
+      [
+        'history',
+        'snapshot',
+        'activity',
+        'submit',
+        'steer',
+        'answer',
+        'stop',
+        'agents',
+        'announce',
+      ].includes(op)
     ) {
       throw Error('unlinked')
     }
@@ -315,6 +327,7 @@ async function connect(session: Session, target: Destination, pair: CryptoKeyPai
   }
   return {
     account: info.account,
+    preferenceKey: to64(fingerprint),
     device,
     label,
     invited: () => !!invite,

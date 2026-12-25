@@ -1,5 +1,13 @@
 // 错误仅映射为固定的本机提示。不要把模型返回、进程日志或配置内容发给对方。
 const messages = {
+  index: '当前项目没有可用的 CodeGraph 索引，请检查所选目录及索引格式。',
+  arguments: '只读查询参数不符合工具要求，请核对字段和类型。',
+  declined: '本机用户未同意此次调用或发送。',
+  blocked: '答复未通过公开内容检查，请调整问题后重试。',
+  tool: '只读查询失败，请检查工具服务及查询条件。',
+  grant: '只读工具授权已失效或配置已变化，请核对本群工具。',
+  empty: '查询结果没有可分享的内容，请调整查询范围。',
+  oversized: '查询结果过大，请缩小查询范围。',
   network: 'Codex 网络连接失败，请检查本机网络和系统代理。',
   timeout: 'Codex 响应超时，请检查本机网络和系统代理。',
   login: 'Codex 登录已失效，请在桌面端重新登录。',
@@ -15,8 +23,22 @@ const messages = {
   failed: 'Codex 未完成分析，请检查桌面端的登录和模型状态。',
 }
 export class AnalysisError extends Error {
-  constructor(code: keyof typeof messages) {
-    super(messages[code])
+  constructor(readonly reason: keyof typeof messages) {
+    super(messages[reason])
+  }
+}
+// 运行记录只接受白名单中的原因，禁止把异常正文、账号和地址带入记录或界面。
+export function runErrorCode(error: unknown) {
+  if (error instanceof AnalysisError && Object.hasOwn(messages, error.reason)) {
+    return 'CODEX_' + error.reason.toUpperCase()
+  }
+}
+export function runErrorHint(code?: string) {
+  if (code?.startsWith('CODEX_')) {
+    const name = code.slice(6).toLowerCase()
+    if (Object.hasOwn(messages, name)) {
+      return messages[name as keyof typeof messages]
+    }
   }
 }
 export function responseError(error: unknown) {
@@ -32,8 +54,11 @@ export function responseError(error: unknown) {
   ) {
     return new AnalysisError('model')
   }
+  if (/timeout|timed out|deadline exceeded/i.test(reason)) {
+    return new AnalysisError('timeout')
+  }
   if (
-    /network|connection|httpConnectionFailed|streamDisconnect|timeout|timed out|sending request|websocket|proxy|dns|tls/i.test(
+    /network|connection|httpConnectionFailed|streamDisconnect|sending request|websocket|proxy|dns|tls/i.test(
       reason
     )
   ) {

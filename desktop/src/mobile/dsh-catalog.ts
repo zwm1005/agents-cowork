@@ -530,6 +530,10 @@ function target(index: Registry, secret: string, project: string, thread?: strin
 export class DshCatalog {
   constructor(private home: string) {}
 
+  accountOwner() {
+    return identity(this.home).owner
+  }
+
   async list(scope?: Scope) {
     const { owner, projects, unavailable } = registry(this.home, scope)
     return { owner, projects, unavailable, label: 'DeepSeek Harness', local: undefined }

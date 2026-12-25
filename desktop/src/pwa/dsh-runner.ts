@@ -5,6 +5,7 @@ import { join, relative, resolve, parse, isAbsolute } from 'node:path'
 import { DshFeed, dshProvider } from '../mobile/dsh-catalog'
 import { RunnerError, type RunInput } from './codex-runner'
 import { dshRpc } from './dsh-rpc'
+import type { NetworkProvider } from '../codex-network'
 import { visible } from './visible'
 
 // 仅作用于当前 SDK 子进程。禁用自动接收其他任务、代码执行、代理、网络工具和设置覆盖。
@@ -226,7 +227,7 @@ function change(cwd: string, data: any): Change | undefined {
   }
 }
 
-async function run(q: RunInput, directory: string) {
+async function run(q: RunInput, directory: string, getNetwork?: NetworkProvider) {
   const { cwd, signal } = q
   signal.throwIfAborted()
   if (
@@ -238,6 +239,7 @@ async function run(q: RunInput, directory: string) {
   ) {
     throw new RunnerError('unsafe')
   }
+  const network = (await getNetwork?.()) ?? {}
   await q.validate()
   signal.throwIfAborted()
   const provider = dshProvider(q.home)
@@ -250,7 +252,7 @@ async function run(q: RunInput, directory: string) {
   let mode = '',
     preset = '',
     policy = ''
-  const rpc = dshRpc(q, patch(directory, cwd, sessionId), async ({ method, params, id }) => {
+  const rpc = dshRpc(q, network, patch(directory, cwd, sessionId), async ({ method, params, id }) => {
     if (method === 'approval/request' && id !== undefined) {
       const item = changes.get(params?.callId)
       if (
@@ -394,10 +396,10 @@ async function run(q: RunInput, directory: string) {
   }
 }
 
-export async function runDsh(q: RunInput) {
+export async function runDsh(q: RunInput, getNetwork?: NetworkProvider) {
   const directory = mkdtempSync(join(tmpdir(), 'cowork-dsh-'))
   try {
-    await run(q, directory)
+    await run(q, directory, getNetwork)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

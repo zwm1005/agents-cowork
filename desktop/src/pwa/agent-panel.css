@@ -1,0 +1,128 @@
+.pa-open,
+.pa-picker,
+.pa-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.pa-open {
+  margin: 6px 20px 0;
+  min-height: 48px;
+  padding: 0 12px;
+  background: var(--soft);
+  border-radius: 13px;
+  font-size: 15px;
+}
+.pa-open span {
+  flex: 1;
+  text-align: right;
+  font-size: 13px;
+  color: var(--grey);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.pa-panel {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  inset: 0;
+  padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  background: white;
+  z-index: 5;
+}
+.pa-panel header {
+  border-bottom: 1px solid var(--edge);
+}
+.pa-body {
+  padding: 22px;
+  overflow-wrap: anywhere;
+}
+.pa-picker {
+  padding: 10px;
+  background: var(--soft);
+  border-radius: 12px;
+  margin-bottom: 16px;
+}
+.pa-picker select {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  font: inherit;
+  font-weight: 600;
+  background: transparent;
+  color: inherit;
+}
+.pa-target {
+  font-size: 14px;
+  color: #41464c;
+}
+.pa-body [role='alert'] {
+  color: #a84225;
+  margin-bottom: 16px;
+}
+.pa-body [role='status'] {
+  margin-top: 20px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.pa-result {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 12px 0;
+  line-height: 1.65;
+  unicode-bidi: plaintext;
+}
+.pa-confirm {
+  padding: 16px;
+  background: #f5f8fc;
+  margin-top: 15px;
+  border-radius: 14px;
+}
+.pa-body textarea {
+  width: 100%;
+  padding: 14px;
+  margin: 18px 0 8px;
+  border: 1px solid #d5d8dc;
+  border-radius: 14px;
+  font: inherit;
+  resize: vertical;
+  color: inherit;
+}
+.pa-history {
+  color: var(--green);
+  font-size: 14px;
+  min-height: 44px;
+}
+.pa-actions {
+  margin-top: 10px;
+}
+.pa-actions button {
+  margin: 0;
+  min-height: 44px;
+}
+.pa-broadcast textarea {
+  font: inherit;
+  font-size: 16px;
+  margin: 14px 0 6px;
+  display: block;
+  width: 100%;
+  height: clamp(98px, 24dvh, 280px);
+  padding: 14px;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  resize: none;
+}
+.pa-broadcast .pa-publish {
+  display: block;
+  background: #175b4a;
+  color: #fff;
+  border-radius: 12px;
+  font-weight: 600;
+  padding: 14px;
+  margin-top: 18px;
+  width: 100%;
+}
+.pa-broadcast .pa-publish:disabled {
+  opacity: 0.45;
+}

@@ -79,7 +79,10 @@ app.serve_forever()`,
   })
   return { base, post, room, dir, token }
 }
-test('群任务设备 · 入群自动授权、私信隔离、加密排队、断线重启、分析草稿和撤权', async (t) => {
+test('群任务设备 · 入群自动授权、私信隔离、加密排队、断线重启、分析草稿和撤权', (t) =>
+  exerciseBoard(t, false))
+test('群任务设备 · 统一隔离分析路径保留任务草稿、重启去重及撤权校验', (t) => exerciseBoard(t, true))
+async function exerciseBoard(t, unified) {
   const temp = mkdtempSync(join(tmpdir(), 'membership-'))
   t.after(() => rmSync(temp, { recursive: true, force: true }))
   const bundle = join(temp, 'work.cjs')
@@ -88,6 +91,7 @@ test('群任务设备 · 入群自动授权、私信隔离、加密排队、断�
       resolveDir: process.cwd(),
       contents: `
         export { WorkClient } from './src/tasks/work-client'
+        export { createReadonlyHost } from './src/agents/readonly-host'
         export { directRequest } from './src/tasks/intake'
         export { taskMembers, memberCredential } from './src/tasks/work-access'
         export { createRoom, keys, admit, welcome } from './src/membership'`,
@@ -98,6 +102,7 @@ test('群任务设备 · 入群自动授权、私信隔离、加密排队、断�
   })
   const {
     WorkClient,
+    createReadonlyHost,
     directRequest,
     createRoom,
     keys,
@@ -141,20 +146,23 @@ test('群任务设备 · 入群自动授权、私信隔离、加密排队、断�
   let offline = false,
     loss = false,
     modelCalls = 0
+  async function infer(mode, payload, signal, task) {
+    modelCalls++
+    assert.equal(mode, 'work')
+    assert.equal(task, undefined)
+    assert.match(payload.message, /排查订单/)
+    assert.doesNotMatch(payload.message, /私信/)
+    return { outcome: 'completed', summary: '本机结果待核实' }
+  }
+  const host = unified ? createReadonlyHost(':memory:', infer) : undefined
+  t.after(() => host?.close())
   function create() {
     return new WorkClient(
       file,
       vault,
       () => undefined,
       () => true,
-      async (mode, payload, signal, task) => {
-        modelCalls++
-        assert.equal(mode, 'work')
-        assert.equal(task, undefined)
-        assert.match(payload.message, /排查订单/)
-        assert.doesNotMatch(payload.message, /私信/)
-        return { outcome: 'completed', summary: '本机结果待核实' }
-      },
+      unified ? async () => assert.fail('不得回退旧分析入口') : infer,
       async (url, options) => {
         requests.push(JSON.parse(options.body))
         if (offline) {
@@ -167,7 +175,8 @@ test('群任务设备 · 入群自动授权、私信隔离、加密排队、断�
         }
         return response
       },
-      'https://tasks.invalid/tandem/'
+      'https://tasks.invalid/tandem/',
+      host?.analyze
     )
   }
   let client = create()
@@ -339,7 +348,7 @@ test('群任务设备 · 入群自动授权、私信隔离、加密排队、断�
   await post('registration', { op: 'restore', device: peer })
   assert.equal((await run(cards)).connected, true)
   client.forget(room)
-})
+}
 test('任务中心网页 · 建单、分派、澄清、聚焦、验收、搜索与归档', { timeout: 45000 }, async (t) => {
   const { base, room, post } = await start(t)
   const { ticket } = await post('open', { room })
@@ -483,7 +492,7 @@ test('任务中心分析切到其他群后继续，返回时保留待审核草�
     window.phase = (phase) => {
       detail.item.runs[0].activity = { phase, elapsed: 88, idle: 0, updated: Date.now() }
     }
-    const request = async (command) => (command.op === 'list' ? board : detail)
+    const request = async (command) => structuredClone(command.op === 'list' ? board : detail)
     const options = {
       interval: 200,
       drafts: window.drafts,
@@ -508,6 +517,8 @@ test('任务中心分析切到其他群后继续，返回时保留待审核草�
   await typing.fill('不要覆盖输入')
   await page.evaluate(() => window.phase('command'))
   await page.locator('.wk-activity').filter({ hasText: '执行命令' }).waitFor({ timeout: 4000 })
+  await page.evaluate(() => window.controller.relabel())
+  assert.match(await page.locator('.wk-activity').innerText(), /执行命令/)
   assert.equal(await typing.inputValue(), '不要覆盖输入')
   await typing.fill('')
   await page.getByRole('button', { name: '本机只读分析' }).click()
@@ -519,4 +530,76 @@ test('任务中心分析切到其他群后继续，返回时保留待审核草�
   await page.waitForFunction(() => window.drafts.get('1'.repeat(32)) === '跨群完成的分析草稿')
   await page.evaluate(() => window.mount())
   assert.equal(await page.locator('#work textarea').inputValue(), '跨群完成的分析草稿')
+})
+
+test('任务中心切换语言保留未提交的搜索、负责人、协作者和正文', async (t) => {
+  const browser = await chromium.launch({
+    executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    headless: true,
+  })
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  await page.setContent('<div id="work"></div>')
+  const { localize } = await import('../scripts/localize.mjs')
+  const path = resolve('../backend/web/work.js')
+  const code = localize(readFileSync(path, 'utf8'), path)
+  await page.addScriptTag({
+    content: buildSync({
+      stdin: {
+        contents: code + "\nexport { chooseLanguage, subscribeLanguage } from './src/language'",
+        resolveDir: process.cwd(),
+      },
+      platform: 'browser',
+      format: 'iife',
+      bundle: true,
+      write: false,
+      globalName: 'WorkUI',
+    }).outputFiles[0].text,
+  })
+  await page.evaluate(async () => {
+    const board = {
+      me: 'A',
+      owner: 'A',
+      write: true,
+      mode: 'manual',
+      items: [],
+      members: ['A', 'B'].map((device) => ({ device, name: device, enabled: true, online: true })),
+    }
+    const item = {
+      id: '1',
+      number: 1,
+      title: '测试任务',
+      state: 'new',
+      author: 'A',
+      round: 1,
+      updated: Date.now(),
+      rev: 1,
+      runs: [],
+    }
+    window.requests = 0
+    const controller = WorkUI.mountWork(document.querySelector('#work'), async ({ op }) => {
+      window.requests++
+      return op === 'list' ? board : { item, events: [] }
+    })
+    WorkUI.subscribeLanguage(() => controller.relabel())
+    window.controller = controller
+    await controller.show()
+  })
+  const search = page.locator('input[type=search]')
+  await search.fill('搜索原文')
+  await page.evaluate(() => WorkUI.chooseLanguage('en'))
+  assert.equal(await search.inputValue(), '搜索原文')
+  await page.evaluate(() => window.controller.show('1'))
+  const lead = page.locator('.wk-team select')
+  await lead.selectOption('A')
+  await page.locator('summary').first().click()
+  const extra = page.locator('input[value=B]')
+  await extra.check()
+  await page.locator('textarea').fill('草稿原文')
+  await page.evaluate(() => WorkUI.chooseLanguage('zh-Hans'))
+  assert.equal(await lead.getAttribute('aria-label'), '负责人')
+  assert.equal(await lead.inputValue(), 'A')
+  assert.ok(await extra.isChecked())
+  assert.equal(await page.locator('textarea').inputValue(), '草稿原文')
+  assert.equal(await page.evaluate(() => window.requests), 2)
 })

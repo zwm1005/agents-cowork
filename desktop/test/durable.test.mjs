@@ -20,7 +20,8 @@ async function load() {
   try {
     await build({
       stdin: {
-        contents: "export * from './src/durable'; export { Rooms } from './src/room-store'",
+        contents:
+          "export {setGroupMode} from './src/membership'; export * from './src/durable'; export { Rooms } from './src/room-store'",
         resolveDir: process.cwd(),
       },
       plugins: [
@@ -52,7 +53,7 @@ async function load() {
     rmSync(tmp, { recursive: true, force: true })
   }
 }
-const { createRoom, keys, admit, welcome, valid, verifyLocal, Rooms } = await load()
+const { setGroupMode, createRoom, keys, admit, welcome, valid, verifyLocal, Rooms } = await load()
 
 test('常驻群 · 成员身份与群主签名、群编号、项目和设备密钥相互绑定', async () => {
   const first = await createRoom('orders-demo', 'AA000001', '群主')
@@ -267,4 +268,113 @@ test('群默认授权 · 新成员只读，本机权限不扩散，关闭两项�
   assert(!reopened.auto && !reopened.autoRead)
   assert.deepEqual(reopened.allowed, [])
   assert.throws(() => load().check(job))
+})
+
+test('按群执行 · 从旧名单升级先暂停，新增成员沿用群模式，重启、换权限和换工具不复用旧请求', async (t) => {
+  const base = realpathSync(mkdtempSync(resolve('test-output', 'mode-')))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const file = join(base, 'groups.dat')
+  const self = 'FF001122',
+    first = 'AA000001',
+    second = 'BB000002',
+    project = 'sample'
+  const load = () =>
+    new Rooms(
+      file,
+      () => ({ device: self }),
+      writeFileSync,
+      () => base
+    )
+  const store = load()
+  let room = await createRoom(project, self, '本人')
+  const id = room.id
+  const save = () => store.save({ room, activate: true })[0]
+  const add = async (device) => {
+    room = await admit(room, { device, name: device, key: (await keys()).public })
+  }
+  await add(first)
+  save()
+  store.allow({ id, devices: [first], local: { devices: [first], path: base } }, base)
+  assert.deepEqual(store.groupCards()[0].allowed, [])
+  room = await setGroupMode(room, 'off')
+  assert.equal(save().mode, 'off')
+  const input = { room: id, project, device: first, id: 'd'.repeat(32) }
+  assert.throws(() => load().check(input))
+  assert.throws(() => store.allow({ id, devices: [first] }))
+  const paused = room
+  room = await setGroupMode(room, 'read')
+  const enabled = save()
+  assert.ok(enabled.revision)
+  assert.deepEqual(enabled.allowed, [first])
+  assert.equal(enabled.local, undefined)
+  assert.throws(() => store.save({ room: paused, activate: true }))
+  await assert.rejects(setGroupMode(room, 'local'))
+  const tools = {
+    server: 'sample',
+    revision: 'c'.repeat(64),
+    tools: [{ name: 'lookup', stamp: 'b'.repeat(64) }],
+  }
+  store.setTools(id, enabled.revision, tools)
+  assert.throws(() => store.setTools(id, enabled.revision))
+  assert.throws(() => load().check({ ...input, agentRevision: enabled.revision }, true))
+  await add(second)
+  const card = save()
+  assert.deepEqual(card.allowed, [first, second])
+  assert.equal(JSON.stringify(welcome(room)).includes('lookup'), false)
+  for (const device of [first, second]) {
+    const q = { ...input, device, agentRevision: card.revision }
+    const grant = load().check(q, true)
+    assert.equal(grant.local, false)
+    assert.deepEqual(grant.mcp, tools)
+    assert.throws(() => load().check(q, true))
+    assert.throws(() => load().check({ ...q, project: 'wrong' }))
+    assert.throws(() => load().check({ ...q, device: self }))
+    assert.throws(() => load().check({ ...q, device: 'DD001122' }))
+  }
+  room = await setGroupMode(room, 'off')
+  const stopped = save()
+  assert.throws(() => store.setTools(id, stopped.revision, tools))
+  assert.throws(() => load().check({ ...input, agentRevision: card.revision }))
+  store.setTools(id, stopped.revision)
+  room = await setGroupMode(room, 'read')
+  assert.equal(save().mcp, undefined)
+  assert.throws(() => load().check({ ...input, agentRevision: card.revision }))
+  assert.throws(() => store.setWorkspace(id, base, base, 'f'.repeat(64)))
+})
+test('个人群权限 · 仅本人本机可执行，不允许邀请、伪造类型或改造单人协作群', async (t) => {
+  const base = realpathSync(mkdtempSync(resolve('test-output', 'private-room-')))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const self = 'FF001122',
+    project = 'sample'
+  const store = new Rooms(
+    join(base, 'groups.dat'),
+    () => ({ device: self }),
+    writeFileSync,
+    () => base
+  )
+  const room = await createRoom(project, self, '本人', 'personal')
+  const peer = { device: 'AA000001', name: '访客', key: (await keys()).public }
+  await assert.rejects(admit(room, peer))
+  await assert.rejects(setGroupMode(await createRoom(project, self, '本人', 'team'), 'local'))
+  const [card] = store.save({ room, activate: true })
+  const q = { room: room.id, project, device: self, agentRevision: card.revision }
+  assert.equal(store.check(q).local, true)
+  assert.throws(() => store.check({ ...q, device: peer.device }))
+  const read = await setGroupMode(room, 'read')
+  assert.equal(
+    await valid(read, { ...read.directory, policy: { ...read.directory.policy, kind: 'team' } }),
+    false
+  )
+  const [next] = store.save({ room: read, activate: true })
+  assert.throws(() => store.check(q))
+  assert.equal(store.check({ ...q, agentRevision: next.revision }).local, false)
+  assert.throws(() =>
+    store.save({
+      room: {
+        ...read,
+        directory: { ...read.directory, policy: { kind: 'team', mode: 'read', revision: 5 } },
+      },
+      activate: true,
+    })
+  )
 })

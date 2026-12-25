@@ -2,6 +2,7 @@ import { localId, messageSchema, terminal, type Scope, type Task } from '../task
 import { TaskRuleError, TaskService } from '../tasks/service'
 import type { TaskStore } from '../tasks/store'
 import { RpcFault, type Api, type Runner, type Snapshot, type Turn } from './contract'
+import { digest } from '../agents/journal'
 
 type Caller = {
   scope: Scope
@@ -269,7 +270,20 @@ export class Broker {
         const task = service.get(id)
         return task.artifact ? [task.artifact.text] : []
       })
-      result = await this.run({ root, history, references, signal })
+      const { service: name, project, binding, principal, epoch } = caller.scope
+      result = await this.run({
+        root,
+        history,
+        references,
+        signal,
+        lease: {
+          principal: digest(principal),
+          scopeId: digest([name, project, binding]),
+          grantRevision: epoch ?? 0,
+          requestId: lease.runId!,
+          valid: caller.valid,
+        },
+      })
     } catch (error) {
       if (!caller.valid()) {
         return false

@@ -6,6 +6,7 @@ import './service-account.css'
 export function useServiceAccount(
   official: boolean,
   showSettings: boolean,
+  hasPeers: boolean,
   onLogin: () => void,
   notify: (message: string) => void
 ) {
@@ -19,7 +20,7 @@ export function useServiceAccount(
   useEffect(() => {
     const request = ++version.current
     setMessage('')
-    // 自建和启动只读本机快照。仅在查看官方设置时刷新用量，不为显示登录按钮申请访客资格。
+    // 成员连通后读取已缓存的登录能力。仅打开官方设置时刷新用量，启动不申领访客资格。
     void window.desk.cloud
       .status(official && showSettings)
       .then((next) => {
@@ -32,7 +33,7 @@ export function useServiceAccount(
           setMessage('无法读取账号信息，请解锁系统安全存储后重试')
         }
       })
-  }, [official, showSettings])
+  }, [official, showSettings, hasPeers])
 
   async function change(login: boolean) {
     if (pending || !official) {
@@ -69,8 +70,7 @@ type Account = ReturnType<typeof useServiceAccount>
 
 export function AccountButton({ account, settings }: { account: Account; settings: () => void }) {
   const signed = account.state?.kind === 'account'
-  const login =
-    !signed && account.state?.loginAvailable !== false && account.state?.configured !== false
+  const login = !signed && account.state?.loginAvailable === true
   return (
     <button
       type="button"
@@ -152,10 +152,10 @@ export function ServiceSettings({
               {signed
                 ? '已登录 · 个人中继'
                 : state.kind === 'expired'
-                  ? '请登录或使用自托管服务'
-                  : '访客体验 · 无需注册'}
+                  ? '访客服务已失效，请检查服务设置'
+                  : '访客模式 · 无需登录'}
             </span>
-            {(signed || state.loginAvailable !== false) && (
+            {(signed || state.loginAvailable === true) && (
               <button
                 type="button"
                 className="text"
@@ -169,7 +169,7 @@ export function ServiceSettings({
           {limit !== undefined && state.kind !== 'expired' && (
             <div className="service-usage">
               <div>
-                {signed ? '本月' : '试用'}中继用量
+                {signed || state.expiresAt === null ? '本月' : '试用'}中继用量
                 <span>
                   {amount(used)} / {amount(limit)}
                 </span>
@@ -193,8 +193,8 @@ export function ServiceSettings({
           {state.memoryOnly && <p>系统安全存储不可用，登录状态只在本次运行有效。</p>}
           {signed ? (
             <p>本机资料已绑定原账号。切换账号请使用独立系统用户。</p>
-          ) : state.loginAvailable === false ? (
-            <p>当前服务尚未开放账号登录。</p>
+          ) : state.loginAvailable !== true ? (
+            <p>默认优先 P2P 直连。仅中继消耗额度，额度用完后仍可直连。</p>
           ) : (
             <p>首次登录后自动开通个人中继，换电脑登录同一账号可共享额度。</p>
           )}

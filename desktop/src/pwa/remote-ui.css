@@ -250,6 +250,32 @@
   text-align: center;
   margin: 17px 0;
 }
+.thread-recovery {
+  font-size: 14px;
+  color: var(--grey);
+  margin-bottom: 16px;
+}
+.thread-recovery .remote-decide {
+  color: #151719;
+}
+.thread-recovery button {
+  min-height: 44px;
+}
+.remote-branch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  min-height: 40px;
+  background: var(--soft);
+  color: var(--grey);
+  font-size: 13px;
+}
+.remote-branch button {
+  min-height: 40px;
+  color: #151719;
+  font-weight: 550;
+}
 .remote-sheet {
   position: fixed;
   inset: auto 0 0 0;

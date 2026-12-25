@@ -9,7 +9,7 @@ import {
   type Directory,
   type Network,
 } from './protocol'
-import { valid } from './membership'
+import { valid, directoryAdvances } from './membership'
 export { keys, valid, createRoom, admit, welcome, verifyLocal } from './membership'
 
 const utf = (s: string) => new TextEncoder().encode(s)
@@ -157,17 +157,7 @@ export class Discovery {
     }
     // 离线期间获准入群的新成员可带来群主签名的新版名单。只接受追加，拒绝回退或替换。
     const d = b.directory
-    if (
-      d.entries.length > r.directory.entries.length &&
-      r.directory.entries.every(
-        (m, i) =>
-          m.device === d.entries[i].device &&
-          m.name === d.entries[i].name &&
-          m.key === d.entries[i].key
-      ) &&
-      !r.ownerKey &&
-      (await valid(r, d))
-    ) {
+    if (directoryAdvances(r.directory, d) && !r.ownerKey && (await valid(r, d))) {
       await this.upgrade(d)
       r = this.room()
     }

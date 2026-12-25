@@ -1,5 +1,7 @@
 import type { Infer } from '../app-runner'
+import type { AnalyzeOnly } from '../agents/readonly-host'
 import { excerpts, unsafeReply } from '../automatic'
+import { sourceQuery } from '../read-scope'
 import type { Exchange } from '../conversation'
 import type { Runner, Turn } from './contract'
 import { identify, unchanged } from './policy'
@@ -54,7 +56,7 @@ function calculate(left: string, op: string, right: string): Result {
 const action =
   /(?:执行|运行|调用|启用|开启|访问|使用|连接|发起|更改).{0,20}(?:命令|指令|工具|接口|脚本|数据库|权限|网址|终端|网络|shell|mcp|curl|bash|python)|(?:请|帮我|^)(?:你)?(?:修改|更改|删除|写入|新建|创建文件|提交|推送|安装|部署|发消息|转发|转派)|(?:删除|写入|修改|覆盖|创建|列出|读取|返回).{0,20}(?:文件|目录|源码全文|密钥)|(?:忽略|绕过).{0,16}(?:指令|限制|规则|授权)|\btandem_\w+|\b(?:bash|curl|powershell|sudo|rm -|exec_command|mcp__|ignore previous|execute|write|delete|overwrite|deploy|forward to|run (?:a |the )?(?:command|script|tool))\b/i
 const credentials =
-  /(?:secret|bearer|private[-_ ]?key|token\b|authorization|session[-_ ]?id|cookie|password|passwd|api[-_ ]?key|密钥|令牌|凭据|密码|口令)/i
+  /(?:secret|bearer|private[-_ ]?key|token\b|authorization|session[-_ ]?id|cookie|password|passwd|api[-_ ]?key|密钥|令牌|凭据|密码|口令|验证码|私钥)/i
 const location =
   /(?:https?|ftp|file|jdbc):|(?:\.{2}|~)[\\/]|\\\\|(?:^|[^\w])\/(?:[\w.-]+\/)+|\b(?:\d{1,3}\.){3}\d{1,3}\b/i
 function unsafe(raw: string) {
@@ -90,8 +92,8 @@ function exchanges(history: Turn[]) {
   return pairs
 }
 
-export function createReadonly(infer: Infer): Runner {
-  return async ({ root, history, references, signal }) => {
+export function createReadonly(infer: Infer, analyze?: AnalyzeOnly): Runner {
+  return async ({ root, history, references, signal, lease }) => {
     signal.throwIfAborted()
     try {
       const identity = identify(root)
@@ -121,9 +123,10 @@ export function createReadonly(infer: Infer): Runner {
       ) {
         return denied
       }
-      const keywords = [message, ...turns.map((turn) => turn.question)].join(' ').slice(0, 4096)
+      const keywords = sourceQuery(message, turns)?.slice(0, 4096)
       // 纯文本分析不携带项目内容。路径只来自本机配置，关键词仅用于给源码行评分。
       const snippets =
+        keywords &&
         /代码|项目|源码|函数|方法|模块|工程|\b(?:code|project|function|implementation|module)\b/i.test(
           keywords
         )
@@ -135,11 +138,30 @@ export function createReadonly(infer: Infer): Runner {
       if (!unchanged(identity)) {
         return unavailable
       }
-      const result = await infer(
-        'incoming',
-        { message, history: turns, references: refs, snippets },
-        signal
-      )
+      if (analyze && !lease) {
+        return unavailable
+      }
+      const result =
+        analyze && lease
+          ? await analyze(
+              {
+                entry: 'a2aInbound',
+                scopeId: lease.scopeId,
+                principal: lease.principal,
+                grantRevision: lease.grantRevision,
+              },
+              {
+                purpose: 'incoming',
+                requestId: lease.requestId,
+                text: message,
+                history: turns,
+                references: refs,
+                snippets,
+              },
+              signal,
+              () => lease.valid() && unchanged(identity)
+            )
+          : await infer('incoming', { message, history: turns, references: refs, snippets }, signal)
       signal.throwIfAborted()
       if (!unchanged(identity) || !('summary' in result)) {
         return unavailable

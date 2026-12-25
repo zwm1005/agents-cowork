@@ -72,6 +72,9 @@ export class Registry {
   get busy() {
     return !!this.broker?.busy
   }
+  get running() {
+    return !!this.server
+  }
   private read() {
     if (!this.policy) {
       this.store = this.host.store()
@@ -85,7 +88,7 @@ export class Registry {
   private state(extra: Partial<PanelState> = {}): PanelState {
     const p = this.policy
     return {
-      running: !!this.server,
+      running: this.running,
       port: p?.port ?? 27884,
       root: p?.workspace?.root,
       publicOrigin: p?.publicOrigin ?? '',

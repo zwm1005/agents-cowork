@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { once } from 'node:events'
+import { createServer, request } from 'node:http'
+import { connect } from 'node:net'
 import {
   existsSync,
   readFileSync,
@@ -21,7 +24,7 @@ const options = { skip: !existsSync(binary), timeout: 30000 }
 const bundle = await build({
   stdin: {
     contents:
-      "export { runDsh } from './src/pwa/dsh-runner'; export { DshCatalog } from './src/mobile/dsh-catalog'",
+      "export { runDsh } from './src/pwa/dsh-runner'; export { DshCatalog } from './src/mobile/dsh-catalog'; export { DshProxy } from './src/codex-network'",
     resolveDir: process.cwd(),
   },
   platform: 'node',
@@ -35,7 +38,7 @@ async function fixture(t, replies) {
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }))
   const entry = join(root, 'runner.cjs')
   writeFileSync(entry, bundle.outputFiles[0].contents)
-  const { runDsh, DshCatalog } = await import(entry)
+  const { runDsh, DshCatalog, DshProxy } = await import(entry)
   const home = join(root, 'dsh')
   const cwd = join(root, '测试项目')
   mkdirSync(cwd)
@@ -67,6 +70,9 @@ async function fixture(t, replies) {
     turns: [],
     messages: [],
     requests: model.requests,
+    baseURL: model.baseURL,
+    home,
+    proxy: new DshProxy(root, home, async () => 'DIRECT', {}),
     root,
     cwd,
     snapshot,
@@ -76,38 +82,104 @@ async function fixture(t, replies) {
     const target = await catalog.executionTarget(scope, secret, project, before.threads[0]?.id)
     const signal = overrides.signal ?? AbortSignal.timeout(15000)
     let check
-    return runDsh({
-      home,
-      binary,
-      ...target,
-      text,
-      signal,
-      validate: async () => {
-        await check
-        await catalog.validateTarget(scope, target.projectId, cwd, result.thread)
+    return runDsh(
+      {
+        home,
+        binary,
+        ...target,
+        text,
+        signal,
+        validate: async () => {
+          await check
+          await catalog.validateTarget(scope, target.projectId, cwd, result.thread)
+        },
+        onThread: (id) => {
+          assert.ok(!result.thread || id === result.thread)
+          if (!result.thread) {
+            check = catalog.validateTarget(scope, target.projectId, cwd, id, signal)
+          }
+          result.thread = id
+        },
+        onTurn: (id) => result.turns.push(id),
+        onSteer: () => assert.fail('不能启用未验证的同轮引导'),
+        onText: (text) => result.output.push(text),
+        onMessages: (messages) => {
+          result.messages = messages
+        },
+        approve: async (request) => {
+          result.approvals.push(request)
+          return result.approvals.length === 1
+        },
+        ...overrides,
       },
-      onThread: (id) => {
-        assert.ok(!result.thread || id === result.thread)
-        if (!result.thread) {
-          check = catalog.validateTarget(scope, target.projectId, cwd, id, signal)
-        }
-        result.thread = id
-      },
-      onTurn: (id) => result.turns.push(id),
-      onSteer: () => assert.fail('不能启用未验证的同轮引导'),
-      onText: (text) => result.output.push(text),
-      onMessages: (messages) => {
-        result.messages = messages
-      },
-      approve: async (request) => {
-        result.approvals.push(request)
-        return result.approvals.length === 1
-      },
-      ...overrides,
-    })
+      result.proxy.network
+    )
   }
   return result
 }
+
+test('DeepSeek · 真实 SDK 仅经指定代理访问测试模型，关闭后续聊改用直连', options, async (t) => {
+  const state = await fixture(t, ['代理成功', '自动成功', '直连成功'])
+  const target = new URL(state.baseURL)
+  const origin = 'http://harness.invalid'
+  const address = join(state.home, '.env')
+  let hits = 0
+  // 仅转到本测试启动的回环模型，同时兼容 CONNECT 和绝对地址请求。
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith(origin + '/anthropic/')) {
+      res.writeHead(403).end()
+      return
+    }
+    hits++
+    const upstream = request(
+      new URL(target.origin + req.url.slice(origin.length)),
+      { method: req.method, headers: req.headers },
+      (response) => {
+        res.writeHead(response.statusCode, response.headers)
+        response.pipe(res)
+      }
+    )
+    req.pipe(upstream)
+  })
+  server.on('connect', (req, socket, head) => {
+    if (req.url !== 'harness.invalid:80') {
+      socket.destroy()
+      return
+    }
+    hits++
+    const upstream = connect(Number(target.port), target.hostname, () => {
+      socket.write('HTTP/1.1 200 Connection established\r\n\r\n')
+      upstream.write(head)
+      socket.pipe(upstream).pipe(socket)
+    })
+    socket.on('error', () => upstream.destroy())
+    upstream.on('error', () => socket.destroy())
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  writeFileSync(address, 'DEEPSEEK_BASE_URL=' + origin + '/anthropic\n')
+  writeFileSync(
+    state.proxy.file,
+    JSON.stringify({ mode: 'manual', address: String(server.address().port) })
+  )
+  await state.run('代理测试')
+  assert.ok(hits > 0)
+  writeFileSync(state.proxy.file, JSON.stringify({ mode: 'auto' }))
+  writeFileSync(
+    address,
+    'DEEPSEEK_BASE_URL=' + origin + '/anthropic\nHTTP_PROXY=' + server.address().port + '\n'
+  )
+  const manualHits = hits
+  await state.run('自动检测测试')
+  assert.ok(hits > manualHits)
+  const before = hits
+  writeFileSync(state.proxy.file, JSON.stringify({ mode: 'off' }))
+  writeFileSync(address, 'DEEPSEEK_BASE_URL=' + state.baseURL + '\nhttp_proxy=http://127.0.0.1:1\n')
+  await state.run('直连测试')
+  assert.equal(hits, before)
+  assert.deepEqual(state.output, ['代理成功', '自动成功', '直连成功'])
+})
 
 const write = (file_path) => ({ name: 'write', input: { file_path, content: 'hello' } })
 test('DeepSeek · SDK 新建、单次文件审批、续聊与拒绝，前后消息和会话一致', options, async (t) => {

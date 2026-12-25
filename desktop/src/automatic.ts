@@ -1,14 +1,18 @@
 import { Activity, type OnStage, type Pulse } from './tasks/activity'
+import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open, opendir, realpath } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { TaskExecutor } from './tasks/executor'
 import type { Observation } from './tasks/model'
 import type { Infer } from './app-runner'
+import type { createWorkspaceLock } from './agents/workspace-lock'
 import { AnalysisError } from './auto-errors'
 import type { AutoInput, AutoResult, ResumeTarget } from './protocol'
 import { sensitive } from './reception'
 import { modelQuestion } from './question'
+import { safeAutoReply, reviewNote } from './auto-reply'
+import { sourceQuery } from './read-scope'
 import { greetingReply, suggestIntent } from './intent'
 import {
   clarificationPrefix,
@@ -172,12 +176,19 @@ export async function excerpts(
 
 const manual = (note: string): AutoResult => ({ kind: 'manual', note })
 export function unsafeReply(text: string) {
-  return (
-    sensitive.test(text) ||
-    privateData.test(text) ||
-    /验证码|私钥|凭据|\btoken\b/i.test(text) ||
-    modelQuestion(text) !== text
-  )
+  return sensitive.test(text) || /[a-z0-9_+=/-]{32,}/i.test(text) || safeAutoReply(text) !== text
+}
+
+export function clarificationIssue(text: string) {
+  if (!text) {
+    return '补充问题为空，请人工跟进。'
+  }
+  if (text.length > 800) {
+    return '补充问题超过 800 字，未自动发送，请精简后回复。'
+  }
+  if (unsafeReply(text)) {
+    return '补充问题可能包含敏感信息，未自动发送，请人工核对。'
+  }
 }
 
 export type GroupDsh = (input: {
@@ -202,7 +213,9 @@ export class Automatic {
     private started?: (q: AutoInput, id: string) => void,
     private conversation?: (q: AutoInput, grant: Grant) => Conversation | undefined,
     private remember?: (q: AutoInput, grant: Grant, target?: ResumeTarget) => void,
-    private dsh?: GroupDsh
+    private dsh?: GroupDsh,
+    private workspaceLock?: Pick<ReturnType<typeof createWorkspaceLock>, 'acquire'>,
+    private toolHome?: string
   ) {}
   cancel(reason: 'quit' | 'revoke' = 'revoke') {
     return this.queue.stop(reason, () => true)
@@ -276,7 +289,12 @@ export class Automatic {
     const validate = () => {
       signal.throwIfAborted()
       const now = this.check(q, false)
-      if (now.root !== root || now.local !== local || now.dshFingerprint !== dshFingerprint) {
+      if (
+        now.revision !== grant.revision ||
+        now.root !== root ||
+        now.local !== local ||
+        now.dshFingerprint !== dshFingerprint
+      ) {
         throw Error('授权已变更')
       }
     }
@@ -304,8 +322,9 @@ export class Automatic {
     }
     const clarify = (question: string, target?: ResumeTarget): AutoResult => {
       const text = replyBody(question.trim()).trim()
-      if (!text || text.length > 800 || unsafeReply(text)) {
-        return manual('请人工核对需要补充的信息')
+      const issue = clarificationIssue(text)
+      if (issue) {
+        return manual(issue)
       }
       validate()
       this.remember?.(q, grant, target)
@@ -318,22 +337,76 @@ export class Automatic {
     }
     const message = modelQuestion(q.text)
     const history = context?.turns
+    const lock = local ? this.workspaceLock : undefined
+    let threadId: string | undefined
+    let completed: ResumeTarget | undefined
+    const dispatch = async <T>(run: () => Promise<T>, acquired?: () => void) => {
+      if (!lock) {
+        return run()
+      }
+      const lease = await lock.acquire(root, signal, {
+        instanceId: dshFingerprint ? 'legacy.dsh' : 'legacy.codex',
+        runId: randomUUID(),
+      })
+      // 旧驱动没有独立的中止回执。取消后即使驱动迟到返回也不能自行解锁。
+      const cancelled = () => {
+        try {
+          lease.quarantine()
+        } catch {
+          // 隔离落库失败时原占用仍有效，退出时再尝试一次。
+        }
+      }
+      let invoked = false
+      let finished = false
+      try {
+        validate()
+        if (lease.path !== root) {
+          throw Error('工作区已变更')
+        }
+        if (acquired) {
+          acquired()
+          validate()
+        }
+        signal.addEventListener('abort', cancelled, { once: true })
+        invoked = true
+        const result = await run()
+        if (threadId && !completed) {
+          throw Error('未确认本机任务结束')
+        }
+        finished = true
+        return result
+      } finally {
+        signal.removeEventListener('abort', cancelled)
+        // Codex 在投递前调用 started。DSH 未暴露投递边界，异常时保守隔离。
+        if (
+          invoked &&
+          (signal.aborted || (dshFingerprint && !finished) || (threadId && !completed))
+        ) {
+          lease.quarantine()
+        } else {
+          lease.release()
+        }
+      }
+    }
     // 明确指定的 DeepSeek 成员不再经过 Codex 意图分类，错误时也不改派。
     if (dshFingerprint) {
-      if (!local || !this.dsh || q.image || q.text.length > 4000) {
+      const dsh = this.dsh
+      if (!local || !dsh || q.image || q.text.length > 4000) {
         return manual('DeepSeek Harness 仅自动处理 4000 字以内的新文字私信，请人工跟进。')
       }
       try {
         validate()
-        const answer = await this.dsh({
-          root,
-          fingerprint: dshFingerprint,
-          device: q.device,
-          text: history ? JSON.stringify({ history, message }) : message,
-          signal,
-          validate,
-          onStage: suggestIntent(q.text) === 'chat' ? undefined : stage,
-        })
+        const answer = await dispatch(() =>
+          dsh({
+            root,
+            fingerprint: dshFingerprint,
+            device: q.device,
+            text: history ? JSON.stringify({ history, message }) : message,
+            signal,
+            validate,
+            onStage: suggestIntent(q.text) === 'chat' ? undefined : stage,
+          })
+        )
         validate()
         if (answer.startsWith('COWORK_CHAT')) {
           return chat(answer.slice('COWORK_CHAT'.length).replace(/^\s*[:：]/, ''))
@@ -344,11 +417,15 @@ export class Automatic {
         if (needsInput(answer)) {
           return clarify(answer)
         }
+        const summary = safeAutoReply(answer)
+        if (!summary) {
+          return manual(reviewNote)
+        }
         observe?.()
         this.accept(q)
         this.remember?.(q, grant)
-        observe?.({ outcome: 'completed', summary: answer })
-        return { kind: 'result', text: '已回复 · ' + answer }
+        observe?.({ outcome: 'completed', summary })
+        return { kind: 'result', text: '已回复 · ' + summary }
       } catch {
         return manual(
           signal.aborted
@@ -357,8 +434,6 @@ export class Automatic {
         )
       }
     }
-    let threadId: string | undefined
-    let completed: ResumeTarget | undefined
     const supplement = needsInput(history?.at(-1)?.reply)
     const image = q.image ?? (supplement ? context?.image : undefined)
     const request = { message, ...(image ? { image } : {}) }
@@ -381,47 +456,70 @@ export class Automatic {
       return { kind: decision.intent }
     }
     validate()
-    observe?.()
-    this.accept(q)
-    stage(local ? 'starting' : 'reading')
+    let accepted = false
+    const accept = () => {
+      observe?.()
+      this.accept(q)
+      accepted = true
+      stage(local ? 'starting' : 'reading')
+    }
+    if (!lock) {
+      accept()
+    }
     try {
       // 已恢复的正式线程自带历史，只有在意图判断阶段提出过补充要求时需补入遗漏的对话。
+      const query = local ? undefined : sourceQuery(message, history)
       const work = {
         ...request,
         ...(history && (!resume || supplement) ? { history } : {}),
         ...(local
           ? {}
           : {
-              snippets: await excerpts(
-                root,
-                [message, ...(history ?? []).map((t) => t.question)].join(' '),
-                signal
-              ),
+              snippets: query ? await excerpts(root, query, signal) : [],
             }),
       }
       validate()
-      const result = await this.infer(
-        'work',
-        work,
-        signal,
-        local
-          ? {
-              root,
-              device: q.device,
-              resume,
-              completed: (target) => {
-                validate()
-                completed = target
-              },
-              started: (id) => {
-                validate()
-                threadId = id
-                this.started?.(q, id)
-              },
-            }
-          : undefined,
-        stage
-      )
+      const analyze = (tools?: import('./agents/mcp-grant').ReadTools) =>
+        this.infer(
+          'work',
+          work,
+          signal,
+          local
+            ? {
+                root,
+                device: q.device,
+                resume,
+                completed: (target) => {
+                  validate()
+                  completed = target
+                },
+                started: (id) => {
+                  validate()
+                  threadId = id
+                  this.started?.(q, id)
+                },
+              }
+            : undefined,
+          stage,
+          tools
+        )
+      const result = await dispatch(async () => {
+        if (!grant.mcp) {
+          return analyze()
+        }
+        if (local || !this.toolHome) {
+          throw Error('只读工具不可用')
+        }
+        const { withReadTools } = await import('./agents/read-mcp')
+        return withReadTools(
+          this.toolHome,
+          grant.mcp,
+          signal,
+          async () => validate(),
+          analyze,
+          root
+        )
+      }, accept)
       validate()
       if (!('summary' in result)) {
         throw new AnalysisError('format')
@@ -429,22 +527,29 @@ export class Automatic {
       if (result.outcome === 'clarify' || (local && needsInput(result.summary.trim()))) {
         return clarify(result.summary, completed)
       }
+      const summary = safeAutoReply(result.summary)
+      if (!summary) {
+        return manual(reviewNote)
+      }
       if (!local || completed) {
         this.remember?.(q, grant, completed)
       }
       // 回复按纯文本回传，保留公式、代码块、路径和原始排版。
-      observe?.({ outcome: result.outcome, summary: result.summary })
+      observe?.({ outcome: result.outcome, summary })
       const status = result.outcome === 'completed' ? (local ? '已回复' : '已完成') : '受阻'
       return {
         kind: 'result',
-        text: status + ' · ' + result.summary,
+        text: status + ' · ' + summary,
         ...(threadId ? { threadId } : {}),
       }
     } catch (error) {
       if (signal.aborted) {
         return manual('已取消自动处理')
       }
-      this.check(q, false)
+      if (!accepted) {
+        return manual('本机工作区不可用或授权已变更，请人工核对。')
+      }
+      validate()
       if (resume && !threadId) {
         return manual('无法确认原会话没有变化，已停止续接，请人工核对。')
       }

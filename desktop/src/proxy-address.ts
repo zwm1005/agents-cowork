@@ -1,3 +1,7 @@
+export const proxyAgents = ['codex', 'dsh'] as const
+export type ProxyAgent = (typeof proxyAgents)[number]
+export const agentNames = { codex: 'Codex', dsh: 'DeepSeek Harness' } as const
+
 // 自动模式只保存选择，不复制检测到的地址或认证信息。
 export type ProxyChoice =
   { mode: 'auto' } | { mode: 'off'; address?: string } | { mode: 'manual'; address: string }
@@ -5,7 +9,7 @@ export type ProxyChoice =
 export type ProxyInfo = {
   enabled: boolean
   address: string
-  source: 'manual' | 'codex' | 'environment' | 'system' | 'direct' | 'unavailable'
+  source: 'manual' | ProxyAgent | 'environment' | 'system' | 'direct' | 'unavailable'
 }
 
 export function proxyAddress(input: string): string | undefined {
@@ -28,7 +32,12 @@ export function proxyAddress(input: string): string | undefined {
   }
 }
 
-export function proxyChoice(raw: unknown): ProxyChoice {
+export function agentAddress(agent: ProxyAgent, input: string) {
+  const address = proxyAddress(input)
+  return agent === 'dsh' && address?.startsWith('socks4:') ? undefined : address
+}
+
+export function proxyChoice(raw: unknown, agent: ProxyAgent = 'codex'): ProxyChoice {
   if (raw && typeof raw === 'object' && 'mode' in raw) {
     if (raw.mode === 'auto') {
       return { mode: 'auto' }
@@ -41,7 +50,7 @@ export function proxyChoice(raw: unknown): ProxyChoice {
       'address' in raw &&
       typeof raw.address === 'string'
     ) {
-      const address = proxyAddress(raw.address)
+      const address = agentAddress(agent, raw.address)
       if (address) {
         return { mode: raw.mode, address }
       }

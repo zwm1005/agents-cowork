@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { windowsEnvironment, windowsWorkspacePath } from '../windows-codex'
-import { sameWorkspace } from '../mobile/catalog'
+import { sameWorkspace, sharedOwnerMatches } from '../mobile/catalog'
+import { openShared, type Shared } from './codex-shared'
 import { dirname, join, relative, resolve, sep, parse as parsePath } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { parse } from 'smol-toml'
@@ -11,7 +13,7 @@ import { codexPermissions } from '../codex-permissions'
 import { visible } from './visible'
 import { ExecutionFeed } from './execution-feed'
 import type { DisplayMessage } from './execution-types'
-import type { Approval } from './remote-types'
+import type { Approval, RemoteJob } from './remote-types'
 
 export type RunInput = {
   binary: string
@@ -19,23 +21,46 @@ export type RunInput = {
   cwd: string
   projectId: string
   threadId?: string
+  submitBefore?: number
+  forkTurnId?: string
+  sharedOwner?: string
   legacy?: boolean
   text: string
   signal: AbortSignal
   onThread: (threadId: string) => void
+  onSharedSubmit?: () => void
   onTurn?: (turnId: string) => void
   onSteer?: (steer: (text: string, clientId: string) => Promise<void>) => void
   onText: (text: string) => void
   onMessages?: (items: DisplayMessage[]) => void
   approve: (request: Omit<Approval, 'id' | 'expires'>) => Promise<boolean>
+  onApprovalResolved?: () => void
   validate: () => Promise<void>
 }
 
 export class RunnerError extends Error {
   constructor(
-    readonly code: 'conflict' | 'unsafe' | 'unavailable' | 'timeout' | 'failed' | 'unsupported'
+    readonly code:
+      | 'conflict'
+      | 'thread_busy'
+      | 'thread_active'
+      | 'fork_changed'
+      | 'delivery_unknown'
+      | 'unsafe'
+      | 'unavailable'
+      | 'timeout'
+      | 'failed'
+      | 'unsupported',
+    readonly busyReason?: RemoteJob['busyReason']
   ) {
     super(code)
+  }
+}
+
+// 只有独立进程明确拒绝恢复同一条会话、尚未发送任何输入时，才可以尝试已有连接。
+class WriterBusy extends RunnerError {
+  constructor(readonly policy: Policy) {
+    super('thread_busy')
   }
 }
 
@@ -192,7 +217,7 @@ function verifyThread(v: any, q: RunInput, policy: Policy) {
     v?.initialTurnsPage?.data?.[0]?.status === 'inProgress' ||
     t?.turns?.at(-1)?.status === 'inProgress'
   ) {
-    throw new RunnerError('conflict')
+    throw new RunnerError('thread_active')
   }
   if (
     !t?.id ||
@@ -200,8 +225,11 @@ function verifyThread(v: any, q: RunInput, policy: Policy) {
     t.ephemeral !== false ||
     t.status?.type !== 'idle' ||
     t.canAcceptDirectInput === false ||
-    (q.threadId && t.id !== q.threadId) ||
-    (t.projectId !== q.projectId && !(q.threadId && q.legacy && t.projectId === null)) ||
+    (q.forkTurnId
+      ? t.id === q.threadId || t.forkedFromId !== q.threadId
+      : q.threadId && t.id !== q.threadId) ||
+    (t.projectId !== q.projectId &&
+      !(q.threadId && !q.forkTurnId && q.legacy && t.projectId === null)) ||
     !sameWorkspace(t.cwd, q.cwd) ||
     !sameWorkspace(v.cwd, q.cwd) ||
     v.runtimeWorkspaceRoots?.length !== 1 ||
@@ -383,6 +411,7 @@ export async function runCodex(
   signal.throwIfAborted()
   if (
     !q.projectId ||
+    (q.forkTurnId && (!q.threadId || q.legacy)) ||
     cwd === parsePath(cwd).root ||
     !sameWorkspace(realpathSync.native(cwd), cwd) ||
     !lstatSync(cwd).isDirectory()
@@ -392,25 +421,57 @@ export async function runCodex(
   const network = await getNetwork()
   const flags = args(home)
   signal.throwIfAborted()
+  try {
+    await session(q, flags, network)
+  } catch (error) {
+    if (!(error instanceof WriterBusy) || !q.threadId || !q.sharedOwner || q.forkTurnId) {
+      throw error
+    }
+    await q.validate()
+    signal.throwIfAborted()
+    const connection = await openShared(home, signal)
+    if (!connection) {
+      signal.throwIfAborted()
+      throw new RunnerError('thread_busy', 'no_connection')
+    }
+    try {
+      signal.throwIfAborted()
+      await session(q, flags, network, connection, error.policy)
+    } finally {
+      connection.close()
+    }
+  }
+}
+
+function session(
+  q: RunInput,
+  flags: string[],
+  network: NodeJS.ProcessEnv,
+  shared?: Shared,
+  expected?: Policy
+) {
+  const { signal, home, cwd } = q
   return new Promise<void>((resolveRun, reject) => {
-    const child = spawn(q.binary, flags, {
-      cwd,
-      stdio: ['pipe', 'pipe', 'ignore'],
-      windowsHide: true,
-      shell: false,
-      env:
-        process.platform === 'win32'
-          ? { ...windowsEnvironment(process.env, home, tmpdir()), ...network }
-          : {
-              ...network,
-              CODEX_HOME: home,
-              HOME: homedir(),
-              USER: process.env.USER,
-              LANG: 'en_US.UTF-8',
-              PATH: '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin',
-              TMPDIR: tmpdir(),
-            },
-    })
+    const child = shared
+      ? undefined
+      : spawn(q.binary, flags, {
+          cwd,
+          stdio: ['pipe', 'pipe', 'ignore'],
+          windowsHide: true,
+          shell: false,
+          env:
+            process.platform === 'win32'
+              ? { ...windowsEnvironment(process.env, home, tmpdir()), ...network }
+              : {
+                  ...network,
+                  CODEX_HOME: home,
+                  HOME: homedir(),
+                  USER: process.env.USER,
+                  LANG: 'en_US.UTF-8',
+                  PATH: '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin',
+                  TMPDIR: tmpdir(),
+                },
+        })
     let thread = '',
       turn = '',
       announcedTurn = '',
@@ -419,12 +480,21 @@ export async function runCodex(
       starting = false
     let awaiting: number | string | undefined
     let policy: Policy
+    const clientId = shared ? randomUUID() : undefined
+    let submitted = false
+    let acknowledged = ''
+    let firstInput = ''
     let steering: { id: string; sent: boolean; done: (error?: Error) => void } | undefined
     const requests = new Set<string>()
     const patches = new Map<string, any[]>()
     const feed = new ExecutionFeed()
     const send = (data: object) => {
-      if (!finished && child.stdin.writable) {
+      if (finished) {
+        return
+      }
+      if (shared) {
+        shared.send(data)
+      } else if (child?.stdin.writable) {
         child.stdin.write(JSON.stringify(data) + '\n')
       }
     }
@@ -480,7 +550,7 @@ export async function runCodex(
             done(new RunnerError('conflict'))
             return
           }
-          if (!child.stdin.writable) {
+          if (child && !child.stdin.writable) {
             done(new RunnerError('unavailable'))
             return
           }
@@ -505,7 +575,12 @@ export async function runCodex(
       if (finished) {
         return
       }
-      if (error && thread && turn) {
+      if (
+        error &&
+        thread &&
+        turn &&
+        !(shared && error instanceof RunnerError && error.code === 'delivery_unknown')
+      ) {
         send({ id: 99, method: 'turn/interrupt', params: { threadId: thread, turnId: turn } })
       }
       finished = true
@@ -513,6 +588,14 @@ export async function runCodex(
       clearTimeout(timer)
       clearTimeout(startup)
       signal.removeEventListener('abort', abort)
+      if (!child) {
+        if (error) {
+          reject(error)
+        } else {
+          resolveRun()
+        }
+        return
+      }
       // 等待 app-server 回收，避免上一轮还在运行时释放会话占用。
       const terminate = setTimeout(
         () => {
@@ -539,16 +622,21 @@ export async function runCodex(
       })
       child.stdin.end()
     }
-    const abort = () => finish(new RunnerError('failed'))
-    const stopped = () => finish(new RunnerError('unavailable'))
-    const timeout = () => finish(new RunnerError('timeout'))
+    const abort = () =>
+      finish(new RunnerError(shared && submitted && !turn ? 'delivery_unknown' : 'failed'))
+    const stopped = () =>
+      finish(
+        new RunnerError(shared ? (submitted ? 'delivery_unknown' : 'thread_busy') : 'unavailable')
+      )
+    const timeout = () =>
+      finish(new RunnerError(shared && submitted && !turn ? 'delivery_unknown' : 'timeout'))
     const startup = setTimeout(timeout, 45000)
     const timer = setTimeout(timeout, 30 * 60000)
     signal.addEventListener('abort', abort, { once: true })
-    child.once('error', stopped)
-    child.once('exit', stopped)
-    child.stdin.on('error', stopped)
-    child.stdout.on('error', stopped)
+    child?.once('error', stopped)
+    child?.once('exit', stopped)
+    child?.stdin.on('error', stopped)
+    child?.stdout.on('error', stopped)
     const ask = async (id: number | string, method: string, p: any) => {
       if (![command, file, permission].includes(method)) {
         send({ id, error: { code: -32601, message: '手机端不支持该操作' } })
@@ -588,6 +676,9 @@ export async function runCodex(
         steering.done(new RunnerError('conflict'))
       }
       const accepted = await q.approve(prompt)
+      if (shared && awaiting !== id) {
+        return
+      }
       if (accepted) {
         await q.validate()
       }
@@ -599,18 +690,78 @@ export async function runCodex(
       const again = review(method, p, cwd, patches)
       answer(accepted && again?.detail === prompt.detail)
     }
+    const confirmTurn = () => {
+      if (!acknowledged || turn) {
+        return
+      }
+      // 其他客户端的 turn/start 也会广播；正在执行时 turn/start 还可能变成引导。
+      // 只认本次回执、开始通知和首条用户消息三者一致的轮次。
+      if (shared && (!announcedTurn || !firstInput)) {
+        return
+      }
+      if (
+        (announcedTurn && acknowledged !== announcedTurn) ||
+        (firstInput && acknowledged !== firstInput)
+      ) {
+        finish(new RunnerError(shared ? 'delivery_unknown' : 'conflict'))
+        return
+      }
+      clearTimeout(startup)
+      turn = acknowledged
+      q.onTurn?.(turn)
+      q.onSteer?.(steer)
+    }
+    const submit = () => {
+      if (finished || submitted || signal.aborted) {
+        return
+      }
+      if (q.submitBefore && Date.now() >= q.submitBefore) {
+        finish(new RunnerError('timeout'))
+        return
+      }
+      submitted = true
+      if (shared) {
+        q.onSharedSubmit?.()
+      }
+      send({
+        id: 4,
+        method: 'turn/start',
+        params: {
+          threadId: thread,
+          clientUserMessageId: clientId,
+          input: [{ type: 'text', text: q.text, text_elements: [] }],
+        },
+      })
+    }
+    const resumeParams = {
+      threadId: q.threadId,
+      excludeTurns: true,
+      initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'summary' },
+    }
+    const readShared = (id: 7 | 8) =>
+      send({ id, method: 'thread/read', params: { threadId: q.threadId, includeTurns: false } })
     const consume = (msg: any) => {
       if (finished) {
         return
       }
       const p = msg.params
       if (msg.method && msg.id !== undefined) {
+        // 共享连接可能重放桌面已有的审批或请求调用桌面专有工具。不能代答或拒绝。
+        if (
+          shared &&
+          (!turn ||
+            p?.threadId !== thread ||
+            p?.turnId !== turn ||
+            ![command, file, permission].includes(msg.method) ||
+            awaiting !== undefined)
+        ) {
+          return
+        }
         void ask(msg.id, msg.method, p).catch(finish)
         return
       }
       if (!msg.method) {
         const v = msg.result
-        // 将引导响应与初始化和 turn/start 分流。迟到的错误不能结束仍在运行的任务。
         if (typeof msg.id === 'string' && msg.id.startsWith('steer:')) {
           if (steering && steering.id === msg.id && steering.sent) {
             if (msg.error?.code === -32601) {
@@ -627,34 +778,99 @@ export async function runCodex(
           return
         }
         if (msg.error || !v) {
-          finish(new RunnerError('failed'))
+          if (
+            !shared &&
+            msg.id === 3 &&
+            q.threadId &&
+            !q.forkTurnId &&
+            !starting &&
+            msg.error?.code === -32600 &&
+            msg.error.message === 'thread ' + q.threadId + ' already has an active writer'
+          ) {
+            finish(new WriterBusy(policy))
+          } else if (msg.id === 3 && q.forkTurnId) {
+            finish(new RunnerError('fork_changed'))
+          } else {
+            finish(
+              new RunnerError(shared ? (submitted ? 'delivery_unknown' : 'thread_busy') : 'failed')
+            )
+          }
           return
         }
         if (msg.id === 1) {
           send({ method: 'initialized', params: {} })
-          send({ id: 2, method: 'config/read', params: { cwd } })
-        } else if (msg.id === 2) {
+          if (shared) {
+            if (
+              !expected ||
+              !q.sharedOwner ||
+              typeof v.codexHome !== 'string' ||
+              realpathSync.native(v.codexHome) !== realpathSync.native(home)
+            ) {
+              throw new RunnerError('unsafe')
+            }
+            policy = expected
+            send({ id: 6, method: 'account/read', params: { refreshToken: false } })
+          } else {
+            send({ id: 2, method: 'config/read', params: { cwd } })
+          }
+        } else if (msg.id === 6 && shared) {
+          if (!q.sharedOwner || !sharedOwnerMatches(home, q.sharedOwner, v)) {
+            throw new RunnerError('unsafe')
+          }
+          readShared(7)
+        } else if ((msg.id === 7 || msg.id === 8) && shared) {
+          const meta = v.thread
+          if (meta?.status?.type === 'active') {
+            throw new RunnerError('thread_active')
+          }
+          // 控制套接字可能属于另一份未加载该会话的服务。不能让它从磁盘争抢写锁。
+          if (meta?.status?.type !== 'idle') {
+            throw new RunnerError(
+              'thread_busy',
+              meta?.status?.type === 'notLoaded' ? 'not_loaded' : undefined
+            )
+          }
+          if (
+            meta.id !== q.threadId ||
+            meta.ephemeral !== false ||
+            (meta.projectId !== q.projectId && !(q.legacy && meta.projectId === null)) ||
+            !sameWorkspace(meta.cwd, cwd) ||
+            meta.canAcceptDirectInput === false
+          ) {
+            throw new RunnerError('unsafe')
+          }
+          if (msg.id === 7) {
+            // 不写入权限、模型、工具或工作区覆盖项，沿用持有者的会话。
+            send({ id: 3, method: 'thread/resume', params: resumeParams })
+          } else if (thread) {
+            submit()
+          }
+        } else if (msg.id === 2 && !shared) {
           verifyConfig(v.config)
           policy = desktopPolicy(home, v)
           send({
             id: 3,
-            method: q.threadId ? 'thread/resume' : 'thread/start',
+            method: q.forkTurnId ? 'thread/fork' : q.threadId ? 'thread/resume' : 'thread/start',
             params: {
               cwd,
               runtimeWorkspaceRoots: [cwd],
               ...policy,
-              ...(q.threadId
+              ...(q.forkTurnId
                 ? {
                     threadId: q.threadId,
-                    excludeTurns: true,
-                    initialTurnsPage: { limit: 1, sortDirection: 'desc', itemsView: 'summary' },
-                  }
-                : {
-                    projectId: q.projectId,
+                    lastTurnId: q.forkTurnId,
                     ephemeral: false,
-                    dynamicTools: [],
-                    selectedCapabilityRoots: [],
-                  }),
+                    deferGoalContinuation: true,
+                    excludeTurns: true,
+                  }
+                : q.threadId
+                  ? resumeParams
+                  : {
+                      projectId: q.projectId,
+                      ephemeral: false,
+                      dynamicTools: [],
+                      selectedCapabilityRoots: [],
+                    }),
             },
           })
         } else if (msg.id === 3 && !starting) {
@@ -662,41 +878,37 @@ export async function runCodex(
           thread = verifyThread(v, q, policy)
           void q
             .validate()
-            .then(() => {
+            .then(async () => {
               if (finished || signal.aborted) {
                 return
               }
               q.onThread(thread)
-              if (!q.threadId) {
-                const name = visible(q.text.trim().split(/\r?\n/)[0], 48)
+              if (q.forkTurnId) {
+                // 新分支在首次发言前就应已入库，先检查归属和授权再执行。
+                await q.validate()
+              }
+              if (!q.threadId || q.forkTurnId) {
+                const name = visible(
+                  (q.forkTurnId ? '手机分支 · ' : '') + q.text.trim().split(/\r?\n/)[0],
+                  48
+                )
                 send({ id: 5, method: 'thread/name/set', params: { threadId: thread, name } })
               }
-              send({
-                id: 4,
-                method: 'turn/start',
-                params: {
-                  threadId: thread,
-                  input: [{ type: 'text', text: q.text, text_elements: [] }],
-                },
-              })
+              if (shared) {
+                readShared(8)
+              } else {
+                submit()
+              }
             })
             .catch(finish)
         } else if (msg.id === 4) {
           const id = v.turn?.id
-          if (
-            !thread ||
-            !id ||
-            typeof id !== 'string' ||
-            turn ||
-            (announcedTurn && announcedTurn !== id)
-          ) {
-            finish(new RunnerError('conflict'))
+          if (!submitted || !thread || !id || typeof id !== 'string' || acknowledged) {
+            finish(new RunnerError(shared ? 'delivery_unknown' : 'conflict'))
             return
           }
-          clearTimeout(startup)
-          turn = id
-          q.onTurn?.(turn)
-          q.onSteer?.(steer)
+          acknowledged = id
+          confirmTurn()
         }
         return
       }
@@ -704,11 +916,28 @@ export async function runCodex(
         return
       }
       if (msg.method === 'turn/started') {
+        if (shared && !submitted) {
+          finish(new RunnerError('thread_active'))
+          return
+        }
         if (!p.turn?.id || (turn && turn !== p.turn.id) || announcedTurn) {
-          finish(new RunnerError('conflict'))
+          finish(new RunnerError(shared ? 'delivery_unknown' : 'conflict'))
           return
         }
         announcedTurn = p.turn.id
+        confirmTurn()
+        return
+      }
+      if (shared && msg.method === 'item/started' && p.item?.type === 'userMessage') {
+        if (!submitted) {
+          finish(new RunnerError('thread_active'))
+        } else if (!turn && p.item.clientId === clientId && !firstInput && p.turnId) {
+          firstInput = p.turnId
+          confirmTurn()
+        } else if (!turn || p.turnId !== turn || !requests.has(p.item.clientId)) {
+          // 另一端在发起或追加输入，放弃控制，不中断、转发或自动补发。
+          finish(new RunnerError('delivery_unknown'))
+        }
         return
       }
       if (
@@ -716,7 +945,16 @@ export async function runCodex(
         awaiting !== undefined &&
         p.requestId === awaiting
       ) {
-        finish(new RunnerError('conflict'))
+        if (shared) {
+          awaiting = undefined
+          q.onApprovalResolved?.()
+        } else {
+          finish(new RunnerError('conflict'))
+        }
+        return
+      }
+      if (shared && submitted && !turn && msg.method === 'turn/completed') {
+        finish(new RunnerError('delivery_unknown'))
         return
       }
       if (!turn) {
@@ -764,7 +1002,17 @@ export async function runCodex(
         }
       }
     }
-    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+    shared?.onClose(stopped)
+    shared?.onMessage((message) => {
+      try {
+        consume(message)
+      } catch (e) {
+        finish(
+          e instanceof RunnerError ? e : new RunnerError(submitted ? 'delivery_unknown' : 'unsafe')
+        )
+      }
+    })
+    child?.stdout.setEncoding('utf8').on('data', (chunk) => {
       if (finished) {
         return
       }

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { ListChecks, X } from '@phosphor-icons/react'
+import { label, subscribeLanguage } from '../language'
+import { X } from '@phosphor-icons/react'
 import { z } from 'zod'
 import { cleanID, taskID, type Bridge, type Item } from '../protocol'
 import { suggestIntent } from '../intent'
@@ -60,9 +61,8 @@ type Snapshot = z.infer<typeof cards>
 export function useWork(desk: Bridge, room: string | undefined, items: Item[]) {
   const [state, setState] = useState<{ room: string; data: Snapshot }>()
   const [error, setError] = useState('')
-  const [panel, setPanel] = useState<{ room: string; id: string }>()
+  const [panel, setPanel] = useState<{ room?: string; id: string }>()
   const [reload, setReload] = useState(0)
-  const ref = useRef<HTMLDialogElement>(null)
   const body = useRef<HTMLDivElement>(null)
   const drafts = useRef(new Map<string, Map<string, string>>())
   const running = useRef(new Map<string, Set<string>>())
@@ -138,13 +138,8 @@ export function useWork(desk: Bridge, room: string | undefined, items: Item[]) {
     }
   }, [desk, room, sources, directSources, reload])
   useEffect(() => {
-    if (!room || !opened || !ref.current) {
+    if (!room || !opened || !body.current || !connected) {
       return
-    }
-    const dialog = ref.current
-    dialog.showModal()
-    if (!body.current || !connected) {
-      return () => dialog.close()
     }
     let roomDrafts = drafts.current.get(room)
     if (!roomDrafts) {
@@ -165,17 +160,16 @@ export function useWork(desk: Bridge, room: string | undefined, items: Item[]) {
       stop: (id) => desk.groupWork(room, { op: 'abort', id }),
     })
     void controller.show(panel.id)
+    const unsubscribe = subscribeLanguage(() => controller.relabel())
     return () => {
+      unsubscribe()
       controller.destroy()
-      dialog.close()
     }
   }, [opened, connected, room, panel?.id, desk])
   function open(id = '') {
-    if (room) {
-      setPanel({ room, id })
-      if (!connected) {
-        refresh()
-      }
+    setPanel({ room, id })
+    if (room && !connected) {
+      refresh()
     }
   }
   async function convert(item: Item) {
@@ -255,51 +249,69 @@ export function useWork(desk: Bridge, room: string | undefined, items: Item[]) {
       </button>
     )
   }
-  const bar = room ? (
-    <>
-      <div className="work-bar">
-        <button type="button" onClick={() => open()}>
-          <ListChecks size={16} />
-          任务中心{!!data?.unread && <b>{data.unread} 个关注任务有更新</b>}
-        </button>
-        <span>
-          {warning ||
-            (data?.pending
-              ? data.pending + ' 条待同步'
-              : connected
-                ? (
-                    { auto: '排查自动建单', suggest: '建议建单', manual: '手动建单' } as Record<
-                      string,
-                      string
-                    >
-                  )[data?.mode || '']
-                : '')}
-        </span>
-      </div>
-      {opened && (
-        <dialog className="work-dialog" ref={ref} onCancel={close}>
-          <div className="work-head">
-            <b>群任务中心</b>
-            <button type="button" aria-label="关闭任务中心" onClick={close}>
-              <X size={17} />
-            </button>
-          </div>
-          {connected ? (
-            <div ref={body} />
-          ) : (
-            <div className="work-connection">
-              <p role="status">{error || '正在使用入群身份连接任务中心…'}</p>
+  const status =
+    warning ||
+    (data?.pending
+      ? data.pending + label(' 条待同步')
+      : connected
+        ? (
+            {
+              auto: label('排查自动建单'),
+              suggest: label('建议建单'),
+              manual: label('手动建单'),
+            } as Record<string, string>
+          )[data?.mode || '']
+        : '')
+  function center(group: string | undefined, enter: () => void) {
+    if (!opened) {
+      return null
+    }
+    return (
+      <section className="work-dialog" aria-label="群任务中心">
+        <div className="work-head">
+          <b>任务中心</b>
+          <span>{group}</span>
+          <small>{status}</small>
+          <button type="button" aria-label="关闭任务中心" onClick={close}>
+            <X size={17} />
+          </button>
+        </div>
+        {connected ? (
+          <div ref={body} />
+        ) : !room || data?.unavailable ? (
+          <div className="work-connection">
+            <p role="status">
+              {group
+                ? error || '当前群聊暂不支持任务中心。'
+                : '连接群聊后，可在这里查看和跟进群任务。'}
+            </p>
+            {room && (
               <button type="button" onClick={refresh}>
                 重新连接
               </button>
-            </div>
-          )}
-        </dialog>
-      )}
-    </>
-  ) : null
+            )}
+            <button type="button" onClick={enter}>
+              {group ? '回到当前群' : '创建或加入群聊'}
+            </button>
+          </div>
+        ) : (
+          <div className="work-connection">
+            <p role="status">{error || '正在使用入群身份连接任务中心…'}</p>
+            <button type="button" onClick={refresh}>
+              重新连接
+            </button>
+          </div>
+        )}
+      </section>
+    )
+  }
   return {
-    bar,
+    center,
+    opened,
+    open,
+    close,
+    status,
+    unread: data?.unread,
     card,
     directMode: connected && data?.direct ? data.mode : undefined,
     isPublic: (m: Item) => !!data?.cards?.some((card) => card.source === m.id),

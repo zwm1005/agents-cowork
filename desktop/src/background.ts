@@ -113,7 +113,7 @@ export class Background {
     if (mac) {
       this.tray.setTitle(unread ? String(Math.min(99, unread)) + (unread > 99 ? '+' : '') : '')
     }
-    const agent = this.agentPort ? 'A2A 只读服务运行中 · ' + this.agentPort : ''
+    const agent = this.agentPort ? '已允许外部 Agent 调用 CoWork · 端口 ' + this.agentPort : ''
     this.tray.setToolTip(['Agents CoWork', status, count, agent].filter(Boolean).join('\n'))
     this.tray.setContextMenu(
       Menu.buildFromTemplate([

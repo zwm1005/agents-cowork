@@ -40,11 +40,23 @@ import {
   type Page,
 } from './client'
 import './app.css'
-import { useRemote, isActive } from './remote-control'
-import { Composer, GrantGuide, JobLink, RemoteNotice, TaskStatus, StopTask } from './remote-ui'
+import { useRemote, isActive, isThreadBlocked } from './remote-control'
+import {
+  Composer,
+  GrantGuide,
+  JobLink,
+  RemoteNotice,
+  TaskStatus,
+  StopTask,
+  ThreadRecovery,
+} from './remote-ui'
 import { ProviderIcon, providerName, type Provider } from './provider-icons'
 import type { DisplayMessage } from './execution-types'
 import type { RemoteJob } from './remote-types'
+import { GroupInbox } from './group-inbox'
+import { PublishText } from './publish-text'
+import { PhoneAgentPanel } from './agent-panel'
+import { useThreadOptions, threadKey } from './thread-options'
 type Chat = Thread & { watch?: string }
 
 const errors: Record<string, string> = {
@@ -282,7 +294,7 @@ function App() {
   const [client, setClient] = useState<Client>()
   const [stage, setStage] = useState<Stage>()
   const [snapshot, setSnapshot] = useState<Snapshot>()
-  const [tab, setTab] = useState<'projects' | 'recent'>('projects')
+  const [tab, setTab] = useState<'projects' | 'recent' | 'groups'>('projects')
   const [assistant, setAssistant] = useState<Provider | 'all'>('all')
   const [project, setProject] = useState('')
   const [thread, setThread] = useState<Chat>()
@@ -306,11 +318,29 @@ function App() {
   const projectTop = useRef(0)
   const loading = useRef(false)
   const remote = useRemote(snapshot ? client : undefined, hidden, fail)
+  const recents = useThreadOptions(client?.preferenceKey)
+  const [menu, more] = useState('')
   const job = remote.state?.job
+  useEffect(() => {
+    if (job?.thread && (job.turn || job.state === 'completed') && client) {
+      const current = {
+        id: job.thread,
+        project: job.project,
+        provider: job.provider,
+        updated: 0,
+        title: '',
+        branch: '',
+      }
+      if (!recents.get(current).mobile) {
+        recents.update(current, { mobile: true })
+      }
+    }
+  }, [client, job?.id, job?.thread, job?.turn, job?.state])
   const watching =
     job &&
     thread?.project === job.project &&
-    (job.id === thread.watch || (isActive(job) && thread.id === job.thread))
+    (job.id === thread.watch ||
+      ((isActive(job) || isThreadBlocked(job)) && thread.id === job.thread))
       ? job
       : undefined
   const finished = useRef('')
@@ -552,6 +582,8 @@ function App() {
       listTop.current = list.current?.scrollTop || 0
       history.pushState({ cowork: true }, '')
     }
+    recents.update(t, { read: t.updated })
+    more('')
     pinned.current = true
     setThread(
       job && remote.active && t.project === job.project && t.id === job.thread
@@ -565,22 +597,27 @@ function App() {
       void read(t)
     }
   }
-  function newChat() {
-    if (!current) {
+  function newChat(workspaceId: string, prefill?: string) {
+    const workspace = snapshot?.projects.find((p) => p.id === workspaceId)
+    if (!workspace || loading.current) {
       return
     }
-    if (!remote.canRun(current.id)) {
-      setGuide(current.id)
+    if (!remote.canRun(workspace.id)) {
+      setGuide(workspace.id)
       return
     }
-    select({
-      project: current.id,
-      provider: current.provider,
+    const target = {
+      project: workspace.id,
+      provider: workspace.provider,
       id: '',
       title: '新建会话',
       updated: 0,
       branch: '',
-    })
+    }
+    select(target)
+    if (prefill && !remote.draft(target)) {
+      remote.setDraft(target, prefill)
+    }
   }
   function viewJob(j: RemoteJob) {
     const t = snapshot?.threads.find((t) => t.id === j.thread && t.project === j.project)
@@ -596,22 +633,29 @@ function App() {
       watch: j.id,
     })
   }
-  function send() {
+  function send(retryId?: string, fork = false, queue = false) {
     if (!thread) {
       return
     }
-    const id = remote.submit(thread)
+    const id = remote.submit(thread, retryId, fork, queue)
     if (id) {
       pinned.current = true
       setThread({ ...thread, watch: id })
     }
   }
+  // 收到分支提交回执后才离开原会话。正式 ID 入库前，按任务编号保存后续草稿。
+  useLayoutEffect(() => {
+    if (thread && watching?.forkedFrom && thread.id === watching.forkedFrom) {
+      setPage(undefined)
+      setThread({ ...thread, id: '', title: '分支会话', watch: watching.id })
+    }
+  }, [thread, watching])
   // 任务结束后从所属助手重读真实记录，随后用工作区快照更新标题和最近列表。
   useEffect(() => {
     if (!client || !snapshot || busy || loading.current || !job || hidden) {
       return
     }
-    if (watching && thread && thread.watch !== job.id) {
+    if (watching && thread && thread.watch !== job.id && !isThreadBlocked(job)) {
       setThread({ ...thread, watch: job.id })
     }
     if (isActive(job) || finished.current === job.id) {
@@ -634,7 +678,10 @@ function App() {
       setThread({
         ...thread,
         id: job.thread,
-        title: thread.id ? thread.title : job.prompt.slice(0, 50) || '新会话',
+        title:
+          thread.id && thread.id !== job.forkedFrom
+            ? thread.title
+            : job.prompt.slice(0, 50) || '新会话',
       })
     }
     void run(async (live) => {
@@ -808,6 +855,9 @@ function App() {
     }
   }
   const current = snapshot?.projects.find((p) => p.id === project)
+  const source =
+    watching?.forkedFrom &&
+    snapshot?.threads.find((t) => t.id === watching.forkedFrom && t.project === watching.project)
   const guideProject = guide && snapshot?.projects.find((p) => p.id === guide)
   const projectName = (id: string) => snapshot?.projects.find((p) => p.id === id)?.name || '工作区'
   const matches = (provider: Provider = 'codex') => assistant === 'all' || assistant === provider
@@ -828,10 +878,44 @@ function App() {
   const providers = new Set(snapshot?.projects.map((p) => p.provider || 'codex'))
   const projects =
     snapshot?.projects.filter((p) => matches(p.provider) && found(p.name, p.directoryHint)) || []
-  const threads =
-    snapshot?.threads.filter(
-      (t) => (project ? t.project === project : matches(t.provider)) && found(t.title, t.branch)
-    ) || []
+  const recent = !project && tab === 'recent'
+  function threadStatus(t: Thread) {
+    const pref = recents.get(t)
+    const task = job?.thread === t.id && job.project === t.project ? job : undefined
+    const status = task?.approval ? '待审批' : task && isActive(task) ? '进行中' : ''
+    const fresh = pref.read !== undefined && t.updated > pref.read
+    return {
+      pref,
+      status,
+      fresh,
+      mobile: !!(pref.mobile || task?.turn || task?.state === 'completed'),
+      title: pref.title || t.title,
+      rank: status ? 3 : pref.pin ? 2 : fresh ? 1 : 0,
+    }
+  }
+  const threads = recent
+    ? (snapshot?.threads ?? [])
+        .filter((t) => {
+          const { pref, status, fresh, title, mobile } = threadStatus(t)
+          const { tab, workspace } = recents
+          return (
+            matches(t.provider) &&
+            (!workspace || t.project === workspace) &&
+            found(title, t.title, t.branch, projectName(t.project)) &&
+            (tab === '已隐藏'
+              ? pref.hide
+              : !pref.hide &&
+                (tab === '全部' ||
+                  (tab === '置顶' && pref.pin) ||
+                  (tab === '有更新' && fresh) ||
+                  (tab === '手机参与' && mobile) ||
+                  tab === status))
+          )
+        })
+        .sort((a, b) => threadStatus(b).rank - threadStatus(a).rank || b.updated - a.updated)
+    : snapshot?.threads.filter(
+        (t) => (project ? t.project === project : matches(t.provider)) && found(t.title, t.branch)
+      ) || []
   const showThreads = project || tab === 'recent'
   const pairing = stage?.stage === 'pending' || stage?.stage === 'ready'
   const warn = error && (
@@ -882,7 +966,7 @@ function App() {
                   <DeviceMobile />
                 </div>
                 <h1>选择你的电脑</h1>
-                <p>打开电脑上 CoWork 的「手机配对」，扫码或输入 8 位数字邀请码。</p>
+                <p>在电脑上打开 CoWork 的「手机与权限 → 手机配对」，扫码或输入 8 位数字邀请码。</p>
                 <input
                   className="mac-invite"
                   aria-label="电脑邀请码"
@@ -974,7 +1058,11 @@ function App() {
             {warn}
           </div>
           <footer>
-            {login && <a className="subtle" href={sourceUrl} target="_blank" rel="noreferrer">源代码</a>}
+            {login && (
+              <a className="subtle" href={sourceUrl} target="_blank" rel="noreferrer">
+                源代码
+              </a>
+            )}
             {login ? (
               <a className="primary" href="./login">
                 使用统一账号登录 <ArrowRight />
@@ -1027,6 +1115,13 @@ function App() {
             )}
           </footer>
         </section>
+      ) : tab === 'groups' && client && snapshot.groups && !thread ? (
+        <GroupInbox
+          hidden={hidden}
+          key={client.preferenceKey}
+          client={client}
+          back={() => setTab('projects')}
+        />
       ) : thread ? (
         <section className="conversation">
           <header>
@@ -1064,6 +1159,18 @@ function App() {
           {warn}
           <RemoteNotice remote={remote} />
           {taskLink}
+          {watching?.forkedFrom && (
+            <div className="remote-branch">
+              <span>
+                {watching.thread ? '分支会话' : execution ? '正在创建分支' : '未能确认分支会话'}
+              </span>
+              {source && (
+                <button disabled={busy || !!remote.pending} onClick={() => select(source)}>
+                  返回原会话
+                </button>
+              )}
+            </div>
+          )}
           <div
             ref={log}
             className="scroll chat"
@@ -1143,6 +1250,15 @@ function App() {
                 hidden={hidden}
               />
             )}
+            {watching && isThreadBlocked(watching) && writable && (
+              <ThreadRecovery
+                job={watching}
+                remote={remote}
+                disabled={busy || !page}
+                retry={(fork, queue) => send(watching.id, fork, queue)}
+                newChat={() => newChat(watching.project, remote.retryPrompt)}
+              />
+            )}
           </div>
           {!writable ? (
             <button className="remote-locked" onClick={() => setGuide(thread.project)}>
@@ -1150,7 +1266,7 @@ function App() {
               只读 · 如何开启远程执行
               <CaretRight />
             </button>
-          ) : (
+          ) : watching?.forkedFrom && !execution && !watching.thread ? null : (
             <Composer
               thread={thread}
               job={execution ? watching : undefined}
@@ -1186,7 +1302,7 @@ function App() {
             <div className="remote-heading">
               <h1>{current?.name || (tab === 'projects' ? '工作区' : '最近会话')}</h1>
               {current && (
-                <button className="remote-new" disabled={busy} onClick={newChat}>
+                <button className="remote-new" disabled={busy} onClick={() => newChat(current.id)}>
                   {remote.canRun(current.id) ? <NotePencil /> : <LockKey />}新建会话
                 </button>
               )}
@@ -1243,28 +1359,111 @@ function App() {
           {warn}
           <RemoteNotice remote={remote} />
           {taskLink}
+          {!current && client && !hidden && (
+            <>
+              {snapshot.posting && <PublishText key={client.device} client={client} />}
+              <PhoneAgentPanel client={client} snapshot={snapshot} occupied={!!remote.active} />
+            </>
+          )}
+          {recent && (
+            <div className="recent-tools">
+              <select
+                aria-label="筛选会话"
+                value={recents.tab}
+                onChange={(e) => recents.choose(e.target.value, recents.workspace)}
+              >
+                {['全部', '置顶', '有更新', '进行中', '待审批', '手机参与', '已隐藏'].map(
+                  (label) => (
+                    <option key={label}>{label}</option>
+                  )
+                )}
+              </select>
+              <select
+                aria-label="筛选工作区"
+                value={recents.workspace}
+                onChange={(e) => recents.choose(recents.tab, e.target.value)}
+              >
+                <option value="">全部工作区</option>
+                {snapshot.projects.map((p) => (
+                  <option value={p.id} key={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           {snapshot.partial && <small className="partial">部分工作区或会话暂不可读</small>}
           <div className="scroll rows" ref={list}>
             {showThreads
-              ? threads.map((t) => (
-                  <button className="row" key={t.project + ':' + t.id} onClick={() => select(t)}>
-                    {!current && (
-                      <div className="assistant-icon">
-                        <ProviderIcon provider={t.provider} label={providerName(t.provider)} />
-                      </div>
-                    )}
-                    <div className="desc">
-                      <strong>{t.title}</strong>
-                      <small>
-                        {current
-                          ? t.branch
-                          : snapshot.projects.find((p) => p.id === t.project)?.name}
-                      </small>
+              ? threads.map((t) => {
+                  const { pref, status, title, fresh } = threadStatus(t)
+                  const key = threadKey(t)
+                  const patch = (change: Parameters<typeof recents.update>[1]) => {
+                    recents.update(t, change)
+                    more('')
+                  }
+                  return (
+                    <div className="recent-line" key={key}>
+                      <button className="row" onClick={() => select(t)}>
+                        {!current && (
+                          <div className="assistant-icon">
+                            <ProviderIcon provider={t.provider} label={providerName(t.provider)} />
+                          </div>
+                        )}
+                        <div className="desc">
+                          <strong>
+                            {recent &&
+                              [
+                                status,
+                                pref.pin && '置顶',
+                                fresh && '有更新',
+                                remote.draft(t) && '草稿',
+                              ]
+                                .filter(Boolean)
+                                .map((tag) => <em key={String(tag)}>{tag} </em>)}
+                            {title}
+                          </strong>
+                          <small>
+                            {current
+                              ? t.branch
+                              : snapshot.projects.find((p) => p.id === t.project)?.name}
+                          </small>
+                        </div>
+                        <time>{date(t.updated)}</time>
+                        <CaretRight />
+                      </button>
+                      {recent && (
+                        <button
+                          aria-label={title + ' 的选项'}
+                          onClick={() => more(menu === key ? '' : key)}
+                        >
+                          •••
+                        </button>
+                      )}
+                      {recent && menu === key && (
+                        <div className="recent-tools">
+                          <button onClick={() => patch({ pin: !pref.pin })}>
+                            {pref.pin ? '取消置顶' : '置顶'}
+                          </button>
+                          <button onClick={() => patch({ read: t.updated })}>标为已读</button>
+                          <button
+                            onClick={() => {
+                              const value = window.prompt('本机重命名，留空恢复原名', title)
+                              if (value !== null) {
+                                patch({ title: value.trim().slice(0, 100) })
+                              }
+                            }}
+                          >
+                            本机重命名
+                          </button>
+                          <button onClick={() => patch({ hide: !pref.hide })}>
+                            {pref.hide ? '恢复' : '仅在最近隐藏'}
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <time>{date(t.updated)}</time>
-                    <CaretRight />
-                  </button>
-                ))
+                  )
+                })
               : projects.map((p) => {
                   const items = snapshot.threads.filter((t) => t.project === p.id)
                   return (
@@ -1304,7 +1503,10 @@ function App() {
           </div>
           {!project && (
             <nav>
-              {(['projects', 'recent'] as const).map((t) => (
+              {(snapshot.groups
+                ? (['projects', 'recent', 'groups'] as const)
+                : (['projects', 'recent'] as const)
+              ).map((t) => (
                 <button
                   key={t}
                   aria-pressed={tab === t}
@@ -1320,7 +1522,7 @@ function App() {
                   ) : (
                     <ChatCircleText weight={tab === t ? 'fill' : 'regular'} />
                   )}
-                  {t === 'projects' ? '工作区' : '最近会话'}
+                  {t === 'projects' ? '工作区' : t === 'groups' ? '群聊' : '最近会话'}
                 </button>
               ))}
             </nav>

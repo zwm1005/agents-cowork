@@ -12,7 +12,7 @@ import {
 } from '@phosphor-icons/react'
 import type { Client, Thread } from './client'
 import type { Approval, RemoteJob } from './remote-types'
-import { isActive, remoteError, type Remote } from './remote-control'
+import { isActive, isThreadBlocked, remoteError, type Remote } from './remote-control'
 import { ProviderIcon, providerName, type Provider } from './provider-icons'
 import './remote-ui.css'
 
@@ -23,6 +23,23 @@ const progress = {
   completed: '任务已完成',
   failed: '任务未完成',
   stopped: '任务已停止',
+}
+function jobLabel(job: RemoteJob) {
+  if (job.queue === 'withdrawn') {
+    return '排队消息已撤回'
+  }
+  if (isActive(job)) {
+    if (job.queue === 'waiting') {
+      return '已排队 · 等待原会话空闲'
+    }
+    if (job.queue === 'checking') {
+      return '正在核对原会话'
+    }
+    if (job.queue === 'accepted' && job.state === 'running') {
+      return '原会话已接收'
+    }
+  }
+  return progress[job.state]
 }
 function Sheet({
   title,
@@ -73,7 +90,7 @@ export function GrantGuide({
         </div>
         {!supported && <p>当前连接未提供远程执行。请先确认电脑上的 CoWork 和手机服务已更新。</p>}
         <ol>
-          <li>在电脑上打开 CoWork，点击左下角「手机配对」。</li>
+          <li>在电脑上打开 CoWork，点击左下角「手机与权限」，再选「手机配对」。</li>
           <li>在已绑定设备中找到这台手机，点击「管理执行权限」。</li>
           <li>
             {provider === 'dsh'
@@ -167,6 +184,13 @@ function TaskIcon({ job }: { job: RemoteJob }) {
 }
 
 export function StopTask({ job, remote }: { job: RemoteJob; remote: Remote }) {
+  if (job.queue === 'waiting') {
+    return (
+      <button disabled={!!remote.pending} onClick={() => void remote.stop(job.id, true)}>
+        撤回
+      </button>
+    )
+  }
   return (
     <button
       className="icon remote-stop"
@@ -193,7 +217,7 @@ export function JobLink({
       {job.approval ? <ShieldCheck /> : <TaskIcon job={job} />}
       <div>
         <strong>
-          {progress[job.state]} · {providerName(job.provider)}
+          {isThreadBlocked(job) ? '消息未发送' : jobLabel(job)} · {providerName(job.provider)}
         </strong>
         <small>
           {project} · {job.prompt}
@@ -237,7 +261,9 @@ export function TaskStatus({
   if (!isActive(job)) {
     return (
       <div className="remote-end" role="status">
-        {job.state === 'failed' ? remoteError(job.error, job.provider) : progress[job.state]}
+        {job.state === 'failed'
+          ? remoteError(job.error, job.provider, job.busyReason)
+          : jobLabel(job)}
       </div>
     )
   }
@@ -251,7 +277,7 @@ export function TaskStatus({
           ? '正在提交决定'
           : remote.pending === 'stop'
             ? '正在停止'
-            : progress[job.state]}
+            : jobLabel(job)}
       </span>
       {approval && (
         <>
@@ -278,6 +304,66 @@ export function TaskStatus({
             />
           )}
         </>
+      )}
+    </div>
+  )
+}
+
+export function ThreadRecovery({
+  job,
+  remote,
+  disabled,
+  retry,
+  newChat,
+}: {
+  job: RemoteJob
+  remote: Remote
+  disabled: boolean
+  retry: (fork: boolean, queue?: boolean) => void
+  newChat: () => void
+}) {
+  const unavailable = disabled || !!remote.pending || remote.disconnected
+  const offerBranch = job.error === 'thread_busy' && job.canFork === true && !!remote.retryPrompt
+  return (
+    <div className="thread-recovery">
+      {!remote.retryPrompt && <p>原消息有内容已隐藏，请核对后重新输入。</p>}
+      {offerBranch && (
+        <p>
+          「带上下文继续」会在同一项目创建分支，沿用最近已完成的对话并发送原消息。原会话保留，两个会话共用工作目录。
+        </p>
+      )}
+      {remote.retryPrompt && (
+        <div className="remote-decide">
+          <button disabled={unavailable} onClick={() => retry(false)}>
+            重试原消息
+          </button>
+          {remote.state?.queue?.includes(job.project) && (
+            <button
+              disabled={unavailable}
+              onClick={() => {
+                if (
+                  window.confirm(
+                    '原会话空闲后发送原消息？最多等待 15 分钟，等待期间可撤回，离线后仍可能执行。服务重启后不补发。'
+                  )
+                ) {
+                  retry(false, true)
+                }
+              }}
+            >
+              排队发送到原会话
+            </button>
+          )}
+          {offerBranch && (
+            <button className="primary" disabled={unavailable} onClick={() => retry(true)}>
+              带上下文继续
+            </button>
+          )}
+        </div>
+      )}
+      {job.error === 'thread_busy' && (
+        <button className="subtle" disabled={disabled || !!remote.pending} onClick={newChat}>
+          新建会话
+        </button>
       )}
     </div>
   )

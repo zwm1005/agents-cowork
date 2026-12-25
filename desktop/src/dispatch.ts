@@ -31,9 +31,9 @@ export const assignment = z.strictObject({
     .describe(
       '补充信息或继续追问时，填写上一条已收到回复的私信编号。保持原收件人并使用新 ticket。'
     ),
-  device: device.describe('当前连接的对方设备编号，取自 tandem_status'),
+  device: device.describe('当前连接的对方设备编号，取自 cowork_status'),
   project: projectID.describe('双方已选择的项目标识，不传路径'),
-  ticket: taskID.describe('本次 tandem_status 返回的发送凭据，同时是消息编号。重试沿用同一编号'),
+  ticket: taskID.describe('本次 cowork_status 返回的发送凭据，同时是消息编号。重试沿用同一编号'),
   text: description.describe('仅发送用户授权转交的内容。不得自动附加本机文件或凭证'),
 })
 export const lookup = z.strictObject({ id: taskID })

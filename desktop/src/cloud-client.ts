@@ -253,6 +253,17 @@ export class CloudClient implements CloudBridge {
       try {
         return this.remember(await this.api('refresh', { refreshToken: p.session.refreshToken }))
       } catch (e) {
+        // 仅在服务端确认长期访客自然过期时，用原安装标识续接，保留设备额度。
+        if (
+          e instanceof CloudError &&
+          e.http === 401 &&
+          e.code === 'GUEST_REFRESH_EXPIRED' &&
+          !this.owner &&
+          p.session.status.kind === 'guest' &&
+          p.session.status.expiresAt === null
+        ) {
+          return this.remember(await this.api('guest', { installation: p.installation }))
+        }
         if (e instanceof CloudError && [401, 403].includes(e.http)) {
           this.expired = true
         }

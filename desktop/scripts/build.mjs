@@ -1,4 +1,5 @@
 import { build } from 'esbuild'
+import { localization } from './localize.mjs'
 import {
   mkdirSync,
   copyFileSync,
@@ -10,7 +11,9 @@ import {
 import { join } from 'node:path'
 
 // 发布包只允许嵌入公开的 HTTPS 站点根地址。开发环境的回环服务不写入程序配置。
-const cloudOrigin = process.env.ACW_CLOUD_ORIGIN || ''
+const cloudOrigin =
+  process.env.ACW_CLOUD_ORIGIN ??
+  (process.argv.includes('--official') ? 'https://cowork.werfamily.fun' : '')
 if (
   cloudOrigin &&
   (!cloudOrigin.startsWith('https://') || new URL(cloudOrigin).origin !== cloudOrigin)
@@ -34,6 +37,7 @@ for (const name of ['updates/bootstrap', 'main', 'preload', 'dispatch-mcp', 'vie
     entryPoints: ['src/' + name + (browser ? '.tsx' : '.ts')],
     bundle: true,
     platform: browser ? 'browser' : 'node',
+    plugins: browser ? [localization] : [],
     target: browser ? 'chrome120' : 'node22',
     format: browser ? 'iife' : 'cjs',
     outfile:
@@ -46,8 +50,6 @@ for (const name of ['updates/bootstrap', 'main', 'preload', 'dispatch-mcp', 'vie
     define: {
       'process.env.NODE_ENV': '"production"',
       __UPDATES__: 'null',
-      __TEAM_RELAY__: 'null',
-      __HAS_TEAM_RELAY__: 'false',
       __CLOUD_ORIGIN__: JSON.stringify(cloudOrigin),
     },
     legalComments: 'eof',

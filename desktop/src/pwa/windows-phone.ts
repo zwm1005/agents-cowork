@@ -6,6 +6,7 @@ import { invitation, phoneList, type PhoneState } from './management'
 import { openPhoneService } from './phone-service'
 import type { NetworkProvider } from '../codex-network'
 import type { State } from './link'
+import type { PhoneBridge } from './agent-bridge'
 
 type Storage = Pick<
   typeof import('electron').safeStorage,
@@ -25,7 +26,9 @@ export class WindowsPhone {
     private home: () => string,
     private storage: Storage,
     private open = openPhoneService,
-    private getNetwork?: NetworkProvider
+    private getNetwork?: NetworkProvider,
+    private getDshNetwork?: NetworkProvider,
+    private agentBridge?: () => PhoneBridge
   ) {
     this.file = join(directory, 'identity.dat')
   }
@@ -73,7 +76,7 @@ export class WindowsPhone {
     try {
       const [binary, dsh] = await Promise.all([
         windowsServer().catch(() => ''),
-        windowsDsh().catch(() => undefined),
+        windowsDsh(this.getDshNetwork).catch(() => undefined),
       ])
       if (this.stopped) {
         return false
@@ -85,7 +88,9 @@ export class WindowsPhone {
         this.load,
         this.save,
         false,
-        this.getNetwork
+        this.getNetwork,
+        this.directory,
+        this.agentBridge?.()
       )
       if (this.stopped) {
         service.close()
@@ -114,10 +119,10 @@ export class WindowsPhone {
     }
   }
 
-  async read(): Promise<PhoneState> {
+  async read(refresh = false): Promise<PhoneState> {
     const current = this.service
     if (current) {
-      const data = await current.link.management()
+      const data = await current.link.management(refresh)
       if (this.service === current) {
         return phoneList.parse({ ...data, connected: current.registry.connected })
       }

@@ -1,0 +1,241 @@
+.window > main[hidden] {
+  display: none;
+}
+.workspace-sidebar {
+  --active: #0c765e;
+  --selected: #e0f1eb;
+  --rule: #dfe6e4;
+  flex: none;
+  width: clamp(202px, 21.8vw, 260px);
+  min-width: 0;
+  padding: 0 13px 12px;
+  background: #f5f7f7;
+  border-color: var(--rule);
+  color: #202827;
+  overflow-y: auto;
+}
+.workspace-sidebar .chrome {
+  flex: none;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+.workspace-sidebar .workspace-toggle {
+  border: 0;
+  background: transparent;
+  color: #415550;
+  padding: 8px;
+  -webkit-app-region: no-drag;
+}
+.workspace-sidebar .brand {
+  position: relative;
+  justify-content: flex-start;
+  border: 0;
+  background: transparent;
+  padding: 9px 8px;
+  gap: 10px;
+}
+.workspace-sidebar .version {
+  color: #48635c;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+.workspace-sidebar .brand {
+  gap: 7px;
+  padding-inline: 5px;
+}
+.workspace-sidebar.compact .version {
+  display: none;
+}
+@media (max-width: 980px) {
+  .workspace-sidebar .brand strong {
+    font-size: 14px;
+  }
+  .workspace-sidebar .brand {
+    gap: 5px;
+    padding-inline: 2px;
+  }
+}
+.workspace-menu {
+  display: grid;
+  gap: 2px;
+  margin: 20px 0 0;
+}
+.workspace-link,
+.workspace-sidebar .sidefoot .settings,
+.workspace-sidebar .sidefoot .account-entry {
+  display: flex;
+  width: 100%;
+  justify-content: flex-start;
+  border: 0;
+  background: transparent;
+  min-height: 42px;
+  padding: 8px 12px;
+  gap: 11px;
+  font-size: 14px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.workspace-sidebar :is(.sidefoot, .workspace-menu, .section) button > svg {
+  color: #48605b;
+  flex: none;
+}
+.workspace-sidebar
+  :is(.workspace-link, .settings, .workspace-toggle, .saved-row, .section button, .brand):hover {
+  background: #e9eeec;
+}
+.workspace-sidebar .workspace-link[aria-current],
+.workspace-sidebar .saved-row.current {
+  background: var(--selected);
+}
+.workspace-sidebar .workspace-link[aria-current] {
+  color: #075e4d;
+}
+.workspace-sidebar .workspace-link[aria-current] svg {
+  color: var(--active);
+}
+.workspace-count,
+.workspace-sidebar .saved-row .room-unread {
+  color: white;
+  background: var(--active);
+  border-radius: 6px;
+  text-align: center;
+  margin-left: auto;
+  min-width: 19px;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0 5px;
+}
+.workspace-sidebar .section {
+  border-top: 1px solid var(--rule);
+  padding: 13px 0 4px 4px;
+  margin: 22px 8px 0;
+  color: #62736f;
+}
+.workspace-sidebar nav {
+  min-height: 54px;
+  scrollbar-width: thin;
+}
+.workspace-sidebar .saved-row .resume {
+  gap: 10px;
+  padding: 6px 0 6px 10px;
+}
+
+.workspace-sidebar .saved-row .group-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+.workspace-sidebar .identity {
+  margin: 10px 5px 0;
+  width: auto;
+  padding: 13px 5px 0;
+  border-color: var(--rule);
+}
+.workspace-sidebar .identity svg {
+  width: 32px;
+  height: 32px;
+  padding: 6px;
+  color: #506761;
+  background: #e6ecea;
+  border-radius: 9px;
+}
+.workspace-pair #phone-pairing {
+  white-space: nowrap;
+}
+.workspace-sidebar.compact {
+  width: 96px;
+  padding-inline: 10px;
+}
+.workspace-sidebar.compact .chrome {
+  height: 84px;
+  padding-top: 48px;
+  justify-content: center;
+}
+.workspace-sidebar.compact
+  :is(.brand, .workspace-link, .section, .resume, .identity, .settings, .account-entry) {
+  justify-content: center;
+  position: relative;
+  padding-inline: 0;
+}
+.workspace-sidebar.compact
+  :is(
+    .brand strong,
+    .workspace-link span,
+    .section span,
+    .resume span:not(.group-avatar),
+    .identity div,
+    .settings span:not(.update-dot),
+    .settings small,
+    .forget,
+    .profile-edit,
+    .no-groups
+  ) {
+  display: none;
+}
+.workspace-sidebar.compact :is(.settings, .account-entry) {
+  font-size: 0;
+  gap: 0;
+}
+.workspace-sidebar.compact :is(.workspace-count, .room-unread) {
+  position: absolute;
+  top: 0;
+  right: 4px;
+  pointer-events: none;
+}
+.workspace-sidebar.compact .saved-row {
+  padding-right: 0;
+  position: relative;
+}
+.chat-main .composer {
+  padding: 8px 12px 12px;
+  margin: 0 clamp(12px, 2vw, 26px) 18px;
+  border: 1px solid #d6dfdc;
+  border-radius: 15px;
+  box-shadow: 0 3px 10px #192f2706;
+}
+.chat-main .composer:focus-within {
+  border-color: #9fbeb4;
+}
+.chat-main .composer textarea {
+  height: 64px;
+  padding-left: 6px;
+}
+.chat-main .mine .bubble {
+  background: #e1f1eb;
+}
+.chat-main .bubble {
+  background: #f2f4f4;
+}
+.chat-main .chat-avatar.self {
+  background: #204f46;
+}
+.chat-main #post {
+  background: #10785f;
+}
+.chat-main #post:disabled {
+  background: #859d96;
+  color: white;
+}
+.chat-main #post:enabled:hover {
+  background: #0b614e;
+}
+@media (max-height: 710px) {
+  .workspace-menu {
+    margin-top: 8px;
+    gap: 0;
+  }
+  .workspace-sidebar .section {
+    margin-top: 10px;
+    padding-top: 6px;
+  }
+  .workspace-sidebar :is(.workspace-link, .sidefoot .settings, .sidefoot .account-entry) {
+    padding-block: 5px;
+    min-height: 36px;
+  }
+  .workspace-sidebar .identity {
+    margin-top: 5px;
+    padding-top: 8px;
+  }
+}

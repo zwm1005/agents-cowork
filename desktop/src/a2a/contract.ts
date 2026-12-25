@@ -35,6 +35,14 @@ export interface Api {
 
 export type Runner = (input: {
   root: string
+  // 仅来自已领取的本机任务，不接受 A2A 报文指定的身份、执行代次或授权。
+  lease?: {
+    principal: string
+    scopeId: string
+    grantRevision: number
+    requestId: string
+    valid(): boolean
+  }
   history: Turn[] // 包含本次请求，按时间升序
   references: string[] // 同一授权范围内引用的已完成任务文本产物
   signal: AbortSignal

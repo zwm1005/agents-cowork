@@ -52,6 +52,26 @@ button {
     background 0.14s,
     color 0.14s;
 }
+#app:not(:empty) + #startup {
+  display: none;
+}
+#startup {
+  display: grid;
+  height: 100dvh;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  color: var(--muted);
+  padding: 24px;
+  text-align: center;
+}
+#startup strong {
+  font-size: 20px;
+  color: var(--ink);
+}
+#startup button:disabled {
+  visibility: hidden;
+}
 button:disabled {
   cursor: default;
   opacity: 0.48;
@@ -584,6 +604,21 @@ button.jump-reply {
   color: var(--muted);
   opacity: 1;
 }
+/* 原生拖动区不受遮罩或 dialog 顶层限制。Portal 也可能挂在 body 下。 */
+body:has(.overlay, dialog[open])
+  :is(.chrome, main > header, .work-head, .am-workspace > .am-heading),
+.am-window:has(dialog[open]) > .am-top,
+.overlay,
+dialog {
+  -webkit-app-region: no-drag;
+}
+:is(.title, .am-top, .am-head, .am-note, .ph-header, .agent-title) button,
+:is(.work-head, .viewer-bar, .panel-top, .chat-search) button {
+  -webkit-app-region: no-drag;
+  min-width: 36px;
+  min-height: 36px;
+  flex-shrink: 0;
+}
 .overlay {
   position: fixed;
   inset: 0;
@@ -593,6 +628,9 @@ button.jump-reply {
   z-index: 5;
 }
 .modal {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr);
   background: white;
   width: 452px;
   padding: 24px 26px;
@@ -601,9 +639,20 @@ button.jump-reply {
   overflow: auto;
   box-shadow: 0 16px 70px #2a2a2a2e;
 }
+.modal-body {
+  overflow: auto;
+  padding: 0 8px;
+  margin: 0 -8px;
+}
+.modal-body > :first-child {
+  margin-top: 0;
+}
 .title {
   justify-content: space-between;
   margin-bottom: 14px;
+}
+.modal > .title > button {
+  margin: -6px;
 }
 h2 {
   font-size: 18px;
@@ -688,7 +737,6 @@ p.warn {
   background: var(--online);
   box-shadow: 0 0 0 3px #16a36a12;
 }
-.peer-routes .presence-dot,
 .permission-row .presence-dot {
   margin-right: 7px;
 }
@@ -920,19 +968,6 @@ p.warn {
   color: var(--muted);
   line-height: 1;
 }
-.net-modal {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto auto;
-  grid-template-columns: minmax(0, 1fr);
-}
-.net-body {
-  overflow: auto;
-  padding: 0 8px;
-  margin: 0 -8px;
-}
-.net-body > :first-child {
-  margin-top: 0;
-}
 .net-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -963,27 +998,6 @@ p.warn {
 }
 .settings-options .auto-room input {
   margin: 0;
-}
-.codex-proxy {
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 12px;
-  margin-bottom: 4px;
-}
-.codex-proxy .proxy-source,
-.codex-proxy small {
-  color: var(--muted);
-  font-size: 12px;
-  padding: 0 4px;
-}
-.codex-proxy .proxy-source {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: 5px;
-}
-.codex-proxy #codex-proxy-address {
-  margin-top: 0;
-  font-size: 13px;
 }
 .connection-fields {
   margin-top: 12px;
@@ -1068,26 +1082,6 @@ p.warn {
 .settings .pending-count {
   margin-left: auto;
 }
-.peer-routes {
-  font-size: 13px;
-  background: var(--soft);
-  border-radius: 10px;
-}
-.peer-routes > div {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 12px;
-  padding: 8px 12px;
-  overflow-wrap: anywhere;
-}
-.peer-routes b {
-  flex: none;
-  max-width: 45%;
-}
-.peer-routes span {
-  text-align: right;
-}
 button.older {
   display: block;
   margin: 6px auto;
@@ -1135,11 +1129,15 @@ button.follow-up.supplement:hover {
   font-size: 12px;
   padding: 4px 7px;
 }
+.arrival-anchor {
+  position: relative;
+  z-index: 1;
+}
 .arrival {
-  position: fixed;
-  top: 68px;
+  position: absolute;
+  top: 6px;
   right: 18px;
-  z-index: 7;
+  max-width: calc(100% - 24px);
   display: flex;
   align-items: center;
   background: white;
@@ -1150,9 +1148,15 @@ button.follow-up.supplement:hover {
   -webkit-app-region: no-drag;
 }
 .arrival button {
+  min-width: 0;
   border: none;
   font-size: 13px;
   padding: 9px;
+}
+.arrival button:last-child {
+  flex: none;
+  min-width: 36px;
+  min-height: 36px;
 }
 .arrival span {
   max-width: 275px;
@@ -1161,21 +1165,124 @@ button.follow-up.supplement:hover {
   white-space: nowrap;
 }
 .arrival b {
+  white-space: nowrap;
   margin-left: 8px;
 }
-button.diagnose {
-  font-size: 13px;
+.diagnosis {
   margin: 12px 0 4px;
 }
-.diagnosis {
+.diagnosis-row,
+.diagnosis strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.diagnosis button {
+  flex: none;
+  font-size: 13px;
+}
+.diagnosis:not([data-tone]) .diagnosis-row {
+  gap: 0;
+}
+.diagnosis[data-tone] [role='status'] {
+  flex: 1;
+}
+.diagnosis strong {
+  font-weight: 600;
+  color: var(--muted);
+}
+.diagnosis[data-tone='ok'] strong {
+  color: #087653;
+}
+.diagnosis[data-tone='limited'] strong {
+  color: #985600;
+}
+.diagnosis[data-tone='error'] strong {
+  color: #b63636;
+}
+.diagnosis-toggle {
+  padding: 8px;
+  gap: 4px;
+  border: 0;
+  color: var(--muted);
+}
+.diagnosis-toggle[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.diagnosis-details {
+  margin-top: 8px;
+  padding: 10px 13px;
+  color: var(--muted);
+  border-radius: 9px;
+  background: var(--soft);
   font-size: 12px;
   line-height: 1.9;
-  padding: 10px 14px;
-  background: var(--soft);
-  border-radius: 10px;
+  overflow-wrap: anywhere;
+  user-select: text;
   font-variant-numeric: tabular-nums;
+}
+.diagnosis-room {
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.diagnosis-heading,
+.diagnosis-member {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.diagnosis-heading {
+  color: var(--ink);
+}
+.diagnosis-heading b {
+  font-size: 13px;
+}
+.diagnosis-heading span {
+  flex: none;
+}
+.diagnosis-member > :first-child {
+  flex: none;
+  max-width: 45%;
+}
+.diagnosis-member > :last-child {
+  text-align: right;
+}
+.diagnosis-issue {
+  color: #985600;
 }
 .modal input:disabled {
   background: var(--soft);
   color: var(--muted);
+}
+
+.group-menu {
+  display: grid;
+  gap: 10px;
+}
+.group-menu button {
+  padding: 12px 14px;
+  justify-content: flex-start;
+}
+.group-menu button svg:last-child {
+  margin-left: auto;
+}
+.invite-ok,
+.invite-ok span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.invite-ok {
+  justify-content: space-between;
+  color: #08765a;
+  font-weight: 550;
+}
+.invite-ok button.text {
+  color: var(--muted);
+}
+#group-pin:not(:placeholder-shown) {
+  letter-spacing: 0.12em;
 }

@@ -741,7 +741,7 @@ test(
     ]) {
       const { run, approved, output } = await simulated(t, flags)
       await assert.rejects(run({ threadId: 'original' }), {
-        code: flags.thread?.status || flags.announcedTurn ? 'conflict' : 'unsafe',
+        code: flags.thread?.status ? 'thread_active' : flags.announcedTurn ? 'conflict' : 'unsafe',
       })
       assert.equal(approved.length, 0)
       assert.equal(output.length, 0)

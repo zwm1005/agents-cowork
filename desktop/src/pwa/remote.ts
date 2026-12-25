@@ -12,6 +12,8 @@ import {
 import type { PhoneDevice } from './management'
 import type { Approval, RemoteJob, RemoteState } from './remote-types'
 import type { RunInput } from './codex-runner'
+import type { WorkspaceLease } from '../agents/workspace-lock'
+import type { phoneWorkspaces } from '../agents/phone-workspace'
 
 const ticket = z.string().regex(/^[a-f0-9]{32}$/)
 const ref = z.string().regex(/^[a-f0-9]{64}$/)
@@ -31,6 +33,8 @@ export const remoteRequest = z.discriminatedUnion('op', [
     epoch: ticket,
     project: ref,
     thread: ref.optional(),
+    forkFromJob: ticket.optional(),
+    queueFromJob: ticket.optional(),
     text: instruction,
   }),
   z.strictObject({
@@ -49,7 +53,7 @@ export const remoteRequest = z.discriminatedUnion('op', [
     approval: ticket,
     accept: z.boolean(),
   }),
-  z.strictObject({ op: z.literal('stop'), ts, id: ticket }),
+  z.strictObject({ op: z.literal('stop'), ts, id: ticket, withdraw: z.literal(true).optional() }),
 ])
 type Command = z.infer<typeof remoteRequest>
 type RemoteCatalog = Pick<Catalog, 'executionTarget' | 'validateTarget'>
@@ -79,6 +83,12 @@ type Context = {
 }
 type Task = {
   job: RemoteJob
+  waitUntil?: number
+  retryTimer?: NodeJS.Timeout
+  completedTurn?: string
+  sharedPending?: boolean
+  sharedIssued?: boolean
+  lease?: WorkspaceLease
   project: Project
   locks: string[]
   signature: string
@@ -107,7 +117,17 @@ function failure(err: unknown) {
   }
   const code = err instanceof Error && 'code' in err ? err.code : undefined
   return typeof code === 'string' &&
-    ['conflict', 'unsafe', 'unavailable', 'timeout', 'unsupported'].includes(code)
+    [
+      'conflict',
+      'thread_busy',
+      'thread_active',
+      'fork_changed',
+      'delivery_unknown',
+      'unsafe',
+      'unavailable',
+      'timeout',
+      'unsupported',
+    ].includes(code)
     ? code
     : 'failed'
 }
@@ -121,8 +141,14 @@ export class RemoteTasks {
     private run: Runner,
     private binary: string,
     private home: string,
-    private dsh?: Runtime
+    private dsh?: Runtime,
+    private coordination?: Pick<ReturnType<typeof phoneWorkspaces>, 'tryAcquire'>
   ) {}
+
+  busy(id: string) {
+    const job = this.slots.get(id)?.last?.job
+    return !!job && running(job)
+  }
 
   private slot(id: string) {
     let slot = this.slots.get(id)
@@ -136,7 +162,21 @@ export class RemoteTasks {
     if (!running(task.job)) {
       return
     }
-    task.job = { ...task.job, state, error, approval: undefined, updated: Date.now() }
+    clearTimeout(task.retryTimer)
+    // 共享服务收到输入后、轮次归属确认前，不可声称已成功停止或重试。
+    if (task.sharedPending && state === 'stopped') {
+      state = 'failed'
+      error = 'delivery_unknown'
+    }
+    const withdrawn = task.job.queue === 'waiting' && state === 'stopped'
+    task.job = {
+      ...task.job,
+      ...(withdrawn ? { queue: 'withdrawn' as const } : {}),
+      state,
+      error,
+      approval: undefined,
+      updated: Date.now(),
+    }
     task.steer = undefined
     task.pending?.(false)
     if (state !== 'completed') {
@@ -196,17 +236,40 @@ export class RemoteTasks {
     const job = slot.last?.job
     // 首次索引校验之前只传回用户自己的请求和运行状态，不展示未确认归属的内容。
     if (slot.last?.indexing && job) {
-      const { id, project, prompt, state, updated, error } = job
+      const { id, project, prompt, state, updated, error, forkFromJob, forkedFrom } = job
       return {
         remote,
         readable,
         epoch: slot.epoch,
-        job: { id, project, provider: job.provider, prompt, state, updated, error, output: '' },
+        job: {
+          id,
+          project,
+          provider: job.provider,
+          prompt,
+          state,
+          updated,
+          error,
+          forkFromJob,
+          forkedFrom,
+          output: '',
+        },
       }
     }
     const canSteer =
       job?.state === 'running' && !!job.turn && !!slot.last?.steer && !slot.last.steering
-    return { remote, readable, epoch: slot.epoch, job: job ? { ...job, canSteer } : undefined }
+    const queue = projects
+      .filter(
+        (p) =>
+          p.provider !== 'dsh' && authorized(device, p) && device.queue?.includes(p.fingerprint)
+      )
+      .map((p) => reference(secret, p.id))
+    return {
+      ...(queue.length ? { queue } : {}),
+      remote,
+      readable,
+      epoch: slot.epoch,
+      job: job ? { ...job, canSteer } : undefined,
+    }
   }
   async command(ctx: Context, req: Command): Promise<RemoteState | { error: string }> {
     if (this.closed || !ctx.current()) {
@@ -222,9 +285,11 @@ export class RemoteTasks {
       if (req.epoch !== slot.epoch) {
         return { error: 'expired' }
       }
-      const signature = createHash('sha256')
-        .update(JSON.stringify([req.project, req.thread, req.text]))
-        .digest('hex')
+      const digest = (source?: string) =>
+        createHash('sha256')
+          .update(JSON.stringify([req.project, req.thread, req.text, source]))
+          .digest('hex')
+      const signature = digest(req.queueFromJob ? 'queue:' + req.queueFromJob : req.forkFromJob)
       if (slot.used.has(req.id)) {
         if (prior?.job.id === req.id && prior.signature === signature) {
           return state
@@ -238,6 +303,35 @@ export class RemoteTasks {
       if (prior && running(prior.job)) {
         return { error: 'busy' }
       }
+      if (
+        req.queueFromJob &&
+        (!state.queue?.includes(req.project) ||
+          !req.thread ||
+          req.forkFromJob ||
+          prior?.job.id !== req.queueFromJob ||
+          prior.job.state !== 'failed' ||
+          prior.job.turn ||
+          !['thread_busy', 'thread_active'].includes(prior.job.error ?? '') ||
+          prior.signature !== digest())
+      ) {
+        return { error: 'denied' }
+      }
+      // 手机只能从本设备刚刚失败的同一条请求创建分支，不能选择原始轮次或路径。
+      if (
+        req.forkFromJob &&
+        (project.provider === 'dsh' ||
+          !req.thread ||
+          !prior?.completedTurn ||
+          prior.job.id !== req.forkFromJob ||
+          !prior.job.canFork ||
+          prior.signature !== digest() ||
+          prior.job.state !== 'failed' ||
+          prior.job.error !== 'thread_busy' ||
+          prior.job.project !== req.project ||
+          prior.job.thread !== req.thread)
+      ) {
+        return { error: 'fork_changed' }
+      }
       // 同一目录可能同时出现在两种助手里，两台手机不能同时让它们写入。
       const locks = [project.fingerprint, ...(project.roots ?? [])]
       if (locks.some((key) => this.locks.has(key))) {
@@ -247,8 +341,24 @@ export class RemoteTasks {
         this.revoke(ctx.device.id)
         return { error: 'expired' }
       }
+      let lease: WorkspaceLease | undefined
+      if (this.coordination && !req.queueFromJob) {
+        try {
+          lease = this.coordination.tryAcquire(project.roots, {
+            instanceId: project.provider ?? 'codex',
+            runId: req.id,
+          })
+          if (!lease) {
+            return { error: 'busy' }
+          }
+        } catch {
+          return { error: 'unavailable' }
+        }
+      }
       const task: Task = {
+        lease,
         signature,
+        completedTurn: req.forkFromJob ? prior?.completedTurn : undefined,
         guidance: new Map(),
         project,
         locks,
@@ -257,7 +367,8 @@ export class RemoteTasks {
           id: req.id,
           project: req.project,
           provider: project.provider,
-          thread: req.thread,
+          thread: req.forkFromJob ? undefined : req.thread,
+          ...(req.forkFromJob ? { forkFromJob: req.forkFromJob, forkedFrom: req.thread } : {}),
           prompt: visible(req.text),
           output: '',
           state: 'starting',
@@ -266,6 +377,11 @@ export class RemoteTasks {
       }
       slot.used.add(req.id)
       slot.last = task
+      if (req.queueFromJob) {
+        task.waitUntil = Date.now() + 15 * 60000
+        this.schedule(task, ctx, req.text)
+        return this.state(ctx)
+      }
       for (const key of locks) {
         this.locks.add(key)
       }
@@ -326,6 +442,9 @@ export class RemoteTasks {
           return { error: 'steer_closed' }
         }
       } else if (req.op === 'stop') {
+        if (req.withdraw && prior.job.queue !== 'waiting') {
+          return { error: 'expired' }
+        }
         this.end(prior, 'stopped')
       } else {
         const { approval } = prior.job
@@ -363,7 +482,56 @@ export class RemoteTasks {
     })
   }
 
+  // 等待时不占工作区，不另建会话。每次尝试都重新检查原设备授权、目录锁和会话归属。
+  private schedule(task: Task, ctx: Context, text: string) {
+    task.job = { ...task.job, state: 'starting', queue: 'waiting', updated: Date.now() }
+    task.retryTimer = setTimeout(() => {
+      if (!running(task.job)) {
+        return
+      }
+      if (
+        !ctx.current() ||
+        !authorized(ctx.device, task.project) ||
+        !ctx.device.queue?.includes(task.project.fingerprint)
+      ) {
+        this.end(task, 'failed', 'scope')
+        return
+      }
+      if (Date.now() >= task.waitUntil!) {
+        this.end(task, 'failed', 'timeout')
+        return
+      }
+      if (task.locks.some((k) => this.locks.has(k))) {
+        this.schedule(task, ctx, text)
+        return
+      }
+      try {
+        if (this.coordination) {
+          task.lease =
+            this.coordination.tryAcquire(task.project.roots, {
+              instanceId: 'codex',
+              runId: task.job.id,
+            }) ?? undefined
+          if (!task.lease) {
+            this.schedule(task, ctx, text)
+            return
+          }
+        }
+      } catch {
+        this.end(task, 'failed', 'unavailable')
+        return
+      }
+      for (const key of task.locks) {
+        this.locks.add(key)
+      }
+      task.job = { ...task.job, queue: 'checking', updated: Date.now() }
+      void this.execute(task, ctx, text)
+    }, 5000)
+    task.retryTimer.unref()
+  }
   private async execute(task: Task, ctx: Context, text: string) {
+    let uncertain = false
+    let wait = false
     const signal = task.abort.signal
     const isDsh = task.project.provider === 'dsh'
     const owner = isDsh ? ctx.dshOwner : ctx.owner
@@ -388,20 +556,45 @@ export class RemoteTasks {
         scope,
         ctx.secret,
         task.job.project,
-        task.job.thread
+        task.job.forkedFrom ?? task.job.thread
       )
       current()
-      let rawThread = target.threadId
-      const checkThread = () =>
-        runtime.catalog.validateTarget(scope, target.projectId, target.cwd, rawThread)
-      if (rawThread) {
-        task.checkThread = checkThread
+      if (
+        task.waitUntil &&
+        (!target.threadId ||
+          reference(ctx.secret, target.projectId, target.threadId) !== task.job.thread)
+      ) {
+        throw new MissingThread()
+      }
+      if (task.waitUntil && Date.now() >= task.waitUntil) {
+        this.end(task, 'failed', 'timeout')
+        return
+      }
+      const fork = !!task.job.forkFromJob
+      if (
+        fork &&
+        (!target.threadId ||
+          !task.completedTurn ||
+          target.completedTurn !== task.completedTurn ||
+          target.legacy)
+      ) {
+        this.end(task, 'failed', 'fork_changed')
+        return
+      }
+      if (!fork && !target.legacy && !isDsh) {
+        task.completedTurn = target.completedTurn
+      }
+      let rawThread = fork ? undefined : target.threadId
+      const checkThread = (id: string) => () =>
+        runtime.catalog.validateTarget(scope, target.projectId, target.cwd, id)
+      if (target.threadId) {
+        task.checkThread = checkThread(target.threadId)
       }
       const indexNew = async (id: string) => {
         try {
           await runtime.catalog.validateTarget(scope, target.projectId, target.cwd, id, signal)
           current()
-          task.checkThread = checkThread
+          task.checkThread = checkThread(id)
           task.indexing = undefined
         } catch (error) {
           this.end(task, 'failed', failure(error))
@@ -430,8 +623,18 @@ export class RemoteTasks {
             checking = false
           })
       }, 10000)
+      let approvalRevision = 0
+      if (task.waitUntil && Date.now() >= task.waitUntil) {
+        this.end(task, 'failed', 'timeout')
+        return
+      }
       await runtime.run({
         ...target,
+        submitBefore: task.waitUntil,
+        forkTurnId: fork ? task.completedTurn : undefined,
+        // 已校验本设备的工作区执行权限。只允许原会话续聊尝试本机共享连接。
+        sharedOwner:
+          process.platform === 'darwin' && !isDsh && !fork && target.threadId ? owner : undefined,
         binary: runtime.binary,
         home: runtime.home,
         text,
@@ -439,6 +642,9 @@ export class RemoteTasks {
         validate,
         onThread: (id) => {
           current()
+          if (fork && id === target.threadId) {
+            throw new MissingThread()
+          }
           if (rawThread && rawThread !== id) {
             throw new MissingThread()
           }
@@ -453,13 +659,19 @@ export class RemoteTasks {
             updated: Date.now(),
           }
         },
+        onSharedSubmit: () => {
+          task.sharedPending = true
+          task.sharedIssued = true
+        },
         onTurn: (id) => {
           current()
+          task.sharedPending = false
           if (!rawThread) {
             throw new MissingThread()
           }
           task.job = {
             ...task.job,
+            ...(task.waitUntil ? { queue: 'accepted' as const } : {}),
             turn: reference(ctx.secret, rawThread, id),
             updated: Date.now(),
           }
@@ -481,19 +693,70 @@ export class RemoteTasks {
           task.job = { ...task.job, output: visible(message), updated: Date.now() }
         },
         approve: async (request) => {
+          const revision = approvalRevision
           await validate()
+          if (revision !== approvalRevision) {
+            return false
+          }
           return this.prompt(task, request)
         },
+        onApprovalResolved: () => {
+          approvalRevision++
+          task.pending?.(false)
+        },
       })
+      task.sharedIssued = false
       await validate()
       this.end(task, 'completed')
     } catch (err) {
-      this.end(task, 'failed', failure(err))
+      const code = !isDsh && err instanceof ActiveThread ? 'thread_active' : failure(err)
+      uncertain = code === 'delivery_unknown' || !!task.sharedIssued
+      if (
+        task.waitUntil &&
+        !uncertain &&
+        !task.job.turn &&
+        running(task.job) &&
+        (code === 'thread_busy' || code === 'thread_active')
+      ) {
+        wait = true
+        return
+      }
+      if (code === 'thread_busy' && !isDsh && !task.job.forkFromJob && !task.job.turn) {
+        // 只传固定原因，避免泄露本机路径、账号或底层 RPC 错误。
+        const reason = err instanceof Error && 'busyReason' in err ? err.busyReason : undefined
+        task.job = {
+          ...task.job,
+          canFork: !!task.completedTurn,
+          busyReason:
+            process.platform !== 'darwin'
+              ? 'unsupported'
+              : reason === 'no_connection' || reason === 'not_loaded'
+                ? reason
+                : undefined,
+        }
+      }
+      this.end(task, 'failed', code)
     } finally {
       clearTimeout(timeout)
       clearInterval(watch)
+      try {
+        if (uncertain) {
+          task.lease?.quarantine()
+        } else {
+          task.lease?.release()
+        }
+      } catch {
+        // 数据库异常保留持有记录，禁止把清理失败解释为可以安全重试。
+        uncertain = true
+      }
+      if (uncertain) {
+        task.job = { ...task.job, state: 'failed', error: 'delivery_unknown' }
+      }
       for (const key of task.locks) {
         this.locks.delete(key)
+      }
+      if (wait && !uncertain && running(task.job)) {
+        this.schedule(task, ctx, text)
       }
     }
   }

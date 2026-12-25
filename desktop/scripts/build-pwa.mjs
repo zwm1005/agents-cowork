@@ -21,7 +21,7 @@ await build({
   minify: true,
   target: 'safari16',
   outfile: web + 'app.js',
-  legalComments: 'none',
+  legalComments: 'eof',
 })
 for (const name of ['index.html', 'manifest.webmanifest']) {
   copyFileSync(src + name, web + name)

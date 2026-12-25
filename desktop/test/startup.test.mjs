@@ -12,7 +12,6 @@ const bundle = buildSync({
       "export { restoreNetwork } from './src/relay-settings'; export { defaults,configSchema } from './src/protocol'",
     resolveDir: process.cwd(),
   },
-  define: { __HAS_TEAM_RELAY__: 'true' },
   write: false,
   format: 'esm',
   platform: 'node',
@@ -30,9 +29,9 @@ const locked = {
   },
 }
 const available = { isEncryptionAvailable: () => true, decryptString: () => 'mock-secret' }
-test('旧版只剩中继密文时不再请求钥匙串，恢复内置模式，保存校验仍然严格', () => {
+test('旧配置只有中继密文时不请求钥匙串，保留仅中继限制并要求补齐凭据', () => {
   let calls = 0
-  const { net } = restoreNetwork(
+  const { net, warning } = restoreNetwork(
     { net: { username: '', relayOnly: true }, encrypted: sealed },
     {
       isEncryptionAvailable() {
@@ -47,7 +46,8 @@ test('旧版只剩中继密文时不再请求钥匙串，恢复内置模式，�
   )
   assert.equal(calls, 0)
   assert.deepEqual(net, { ...defaults, relayOnly: true })
-  assert(configSchema.safeParse(net).success)
+  assert.ok(warning)
+  assert(!configSchema.safeParse(net).success)
   assert(!configSchema.safeParse({ ...net, password: 'test' }).success)
   assert(!configSchema.safeParse({ ...net, username: 'only' }).success)
 })
@@ -72,7 +72,7 @@ test('临时拒绝、系统不可用、空密码时保留账号密文和仅中�
     assert.equal(restored.disk.password, '')
   }
 })
-test('缺失凭据时仍保留原私有信令和中继地址，不向外部地址附带团队凭据', () => {
+test('缺失凭据时仍保留原私有信令和中继地址，不附带其他服务的凭据', () => {
   const broker = 'wss://broker.invalid/mqtt'
   const { net, warning } = restoreNetwork(
     { net: { ...custom, broker, username: '' }, encrypted: sealed },
@@ -135,8 +135,14 @@ test(
     await launch(false, async (page, info, calls) => {
       assert.equal(calls, 0)
       assert.equal(info.net.password, '')
+      const runtime = await page.evaluate(() => window.desk.runtime())
+      assert.equal(runtime.alerts, true)
+      assert.equal(runtime.notifications, true)
     })
-    writeFileSync(settings, JSON.stringify({ ...initial, net: custom }))
+    writeFileSync(
+      settings,
+      JSON.stringify({ ...initial, net: custom, alerts: false, notifications: false })
+    )
     await launch(true, async (page, info) => {
       assert(info.relayWarning)
       await page.getByRole('button', { name: '设置', exact: true }).click()
@@ -146,8 +152,13 @@ test(
       assert.equal(stored.net.username, custom.username)
       assert.equal(stored.encrypted, sealed)
       assert.equal(stored.automaticUpdates, false)
+      assert.equal(stored.alerts, false)
+      assert.equal(stored.notifications, false)
     })
     await launch(false, async (page, info) => {
+      const runtime = await page.evaluate(() => window.desk.runtime())
+      assert.equal(runtime.alerts, false)
+      assert.equal(runtime.notifications, false)
       assert.equal(info.net.password, 'mock-secret')
       assert.equal(info.net.username, custom.username)
       assert(!readFileSync(settings, 'utf8').includes('mock-secret'))

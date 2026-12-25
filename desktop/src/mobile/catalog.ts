@@ -200,6 +200,26 @@ export function reference(secret: string, ...fields: string[]) {
   return createHmac('sha256', secret).update(JSON.stringify(fields)).digest('hex')
 }
 
+function identityOf({ account, userId, workspaceRouting }: any, local: Local) {
+  if (account?.type !== 'chatgpt' || !userId || !workspaceRouting?.chatgptAccountId) {
+    throw new AccessLost('请在 Codex 登录可识别的 ChatGPT 账号')
+  }
+  return {
+    owner: hash([
+      userId,
+      workspaceRouting.chatgptAccountId,
+      workspaceRouting.backendOrigin,
+      local?.owner,
+    ]),
+    label: [account.email, account.workspaceName].filter(Boolean).join(' · ') || '当前 Codex 账号',
+  }
+}
+
+// 另一个 app-server 即使使用同一 CODEX_HOME，也可能仍登录着切换前的账号。
+export function sharedOwnerMatches(home: string, owner: string, account: unknown) {
+  return identityOf(account, localSettings(home)).owner === owner
+}
+
 export class Catalog {
   constructor(
     private home: string,
@@ -226,22 +246,7 @@ export class Catalog {
   }
 
   private async identity(local: Local) {
-    const { account, userId, workspaceRouting } = await this.call('account/read', {
-      refreshToken: false,
-    })
-    if (account?.type !== 'chatgpt' || !userId || !workspaceRouting?.chatgptAccountId) {
-      throw new AccessLost('请在 Codex 登录可识别的 ChatGPT 账号')
-    }
-    return {
-      owner: hash([
-        userId,
-        workspaceRouting.chatgptAccountId,
-        workspaceRouting.backendOrigin,
-        local?.owner,
-      ]),
-      label:
-        [account.email, account.workspaceName].filter(Boolean).join(' · ') || '当前 Codex 账号',
-    }
+    return identityOf(await this.call('account/read', { refreshToken: false }), local)
   }
 
   async list(scope?: Scope) {
@@ -252,12 +257,14 @@ export class Catalog {
     }
     const all: Project[] = []
     const unavailable: string[] = []
+    const unreadable: string[] = []
     for (const p of await this.all('project/list', {})) {
       const roots: string[] = p.roots.map((r: any) =>
         process.platform === 'win32' ? windowsWorkspacePath(r.path) : r.path
       )
       if (!roots.length || !roots.every(directory)) {
         unavailable.push(p.name)
+        unreadable.push(hash([p.id, roots]))
         continue
       }
       all.push({ id: p.id, name: p.name, roots, fingerprint: hash([p.id, roots]) })
@@ -266,7 +273,10 @@ export class Catalog {
     if (scope && (projects.length !== scope.projects.length || !projects.length)) {
       throw new AccessLost()
     }
-    return { ...identity, projects, local, unavailable }
+    if ((await this.identity(this.settings(this.home))).owner !== identity.owner) {
+      throw new AccessLost()
+    }
+    return { ...identity, projects, local, unavailable, unreadable }
   }
 
   private allowed(t: Thread, p: Project, local: Local) {
@@ -340,7 +350,18 @@ export class Catalog {
   }
 
   // 只允许从当前账号未归档的项目里反查真实路径和会话，手机不能提供路径或原始 ID。
-  async executionTarget(scope: Scope, secret: string, project: string, thread?: string) {
+  async executionTarget(
+    scope: Scope,
+    secret: string,
+    project: string,
+    thread?: string
+  ): Promise<{
+    cwd: string
+    projectId: string
+    threadId?: string
+    legacy: boolean
+    completedTurn?: string
+  }> {
     const { projects, local } = await this.list(scope)
     const p = projects.find((candidate) => reference(secret, candidate.id) === project)
     if (!p) {
@@ -369,7 +390,15 @@ export class Catalog {
     if (meta.status?.type === 'active' || page.data[0]?.status === 'inProgress') {
       throw new ActiveThread()
     }
-    return { cwd: row.cwd, projectId: p.id, threadId: row.id, legacy: meta.projectId === null }
+    const latest = page.data[0]
+    return {
+      cwd: row.cwd,
+      projectId: p.id,
+      threadId: row.id,
+      legacy: meta.projectId === null,
+      completedTurn:
+        latest?.status === 'completed' && typeof latest.id === 'string' ? latest.id : undefined,
+    }
   }
 
   // 仅本次 thread/start 产生的新 ID 允许等待首次入库。续聊和已验证的会话仍然严格校验。

@@ -5,6 +5,7 @@ import { join, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { DshCatalog } from '../mobile/dsh-catalog'
 import { runDsh } from './dsh-runner'
+import type { NetworkProvider } from '../codex-network'
 import type { Runner } from './remote'
 
 const execute = promisify(execFile)
@@ -25,7 +26,7 @@ async function verify(app: string) {
   return binary
 }
 
-export async function macDsh() {
+export async function macDsh(getNetwork?: NetworkProvider) {
   for (const dir of ['/Applications', join(homedir(), 'Applications')]) {
     const app = join(dir, 'DeepSeek Harness.app')
     try {
@@ -37,7 +38,7 @@ export async function macDsh() {
           throw Error('DeepSeek Harness 已变更')
         }
         await input.validate()
-        await runDsh(input)
+        await runDsh(input, getNetwork)
       }
       return { binary, home, catalog, run }
     } catch {

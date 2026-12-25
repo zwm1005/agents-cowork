@@ -364,7 +364,8 @@ test(
     })
     await launch(async (page, app) => {
       await page.locator('#group-join').waitFor()
-      await page.getByRole('button', { name: '登录', exact: true }).waitFor()
+      await page.getByRole('button', { name: '访客与中继用量', exact: true }).waitFor()
+      assert.equal(await page.getByRole('button', { name: '登录', exact: true }).count(), 0)
       assert.equal(await app.evaluate(() => global.reads), 0)
       assert.deepEqual(await app.evaluate(() => global.calls), [])
       await settings(page)

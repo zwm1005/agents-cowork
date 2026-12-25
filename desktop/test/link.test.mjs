@@ -5,8 +5,7 @@ import { build } from 'esbuild'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { randomBytes } from 'node:crypto'
-import { spawn } from 'node:child_process'
-import { setTimeout as delay } from 'node:timers/promises'
+import { localRelay } from './local-relay.mjs'
 import { WebSocketServer } from 'ws'
 import mp from 'mqtt-packet'
 async function broker(t) {
@@ -114,43 +113,7 @@ async function run(t, kind) {
   const local = live ? null : await broker(t)
   const net = local ? { broker: local.broker, stun: 'stun:127.0.0.1:39891' } : {}
   if (kind === 'relay' || kind === 'relay-tcp') {
-    const port = 40000 + Math.floor(Math.random() * 9000)
-    const secret = randomBytes(20).toString('hex')
-    const child = spawn(
-      '/opt/homebrew/bin/turnserver',
-      [
-        '-n',
-        '--no-tls',
-        ...(kind === 'relay-tcp' ? ['--no-udp'] : []),
-        '-L',
-        '127.0.0.1',
-        '-E',
-        '127.0.0.1',
-        '-p',
-        String(port),
-        '--lt-cred-mech',
-        '--realm',
-        'local.test',
-        '--user',
-        'desk:' + secret,
-        '--allow-loopback-peers',
-        '--no-multicast-peers',
-        '--min-port=50120',
-        '--max-port=50160',
-        '--log-file=stdout',
-        '--pidfile=/dev/null',
-      ],
-      { stdio: 'ignore' }
-    )
-    t.after(() => child.kill('SIGTERM'))
-    await delay(700)
-    assert.equal(child.exitCode, null)
-    Object.assign(net, {
-      username: 'desk',
-      password: secret,
-      turn: 'turn:127.0.0.1:' + port,
-      relayOnly: true,
-    })
+    Object.assign(net, await localRelay(t, kind === 'relay-tcp'))
   }
   const start = async (p, host, code) =>
     p.evaluate(
@@ -254,7 +217,7 @@ for (const kind of process.env.LIVE_EMQX === '1'
   test('真实 WebRTC ' + kind, { timeout: 68000 }, (t) => run(t, kind))
 }
 
-test('内置中继仅匹配团队地址，保留自定义账号，换服不附带团队凭据', async () => {
+test('自托管不注入中继凭据，仅中继模式必须填写账号和密码', async () => {
   const { outputFiles } = await build({
     stdin: {
       contents:
@@ -266,10 +229,6 @@ test('内置中继仅匹配团队地址，保留自定义账号，换服不附�
     format: 'cjs',
     write: false,
     packages: 'external',
-    define: {
-      __HAS_TEAM_RELAY__: 'true',
-      __TEAM_RELAY__: JSON.stringify({ username: 'team', password: 'fixture-only' }),
-    },
   })
   const req = (await import('node:module')).createRequire(import.meta.url)
   const m = { exports: {} }
@@ -277,13 +236,14 @@ test('内置中继仅匹配团队地址，保留自定义账号，换服不附�
   load(m, m.exports, req)
   const { Link, defaults, configSchema } = m.exports
   const setup = (overrides) => new Link({ ...defaults, ...overrides }).net
-  assert.equal(setup({}).username, 'team')
-  assert.equal(setup({ turn: defaults.turn + '?transport=tcp' }).username, 'team')
+  assert.equal(setup({}).username, '')
+  assert.equal(setup({ official: true }).password, '')
+  const credentials = { username: 'custom', password: 'different' }
+  assert(!configSchema.safeParse({ ...defaults, official: true, ...credentials }).success)
+  assert.equal(setup({ turn: defaults.turn + '?transport=tcp' }).username, '')
   assert.equal(setup({ turn: 'turn:other.test:3478' }).password, '')
-  assert.equal(setup({ username: 'custom', password: 'different' }).username, 'custom')
-  assert(configSchema.safeParse({ ...defaults, relayOnly: true }).success)
-  assert(
-    !configSchema.safeParse({ ...defaults, relayOnly: true, turn: 'turn:other.test:3478' }).success
-  )
+  assert.equal(setup(credentials).username, credentials.username)
+  assert(configSchema.safeParse({ ...defaults, ...credentials, relayOnly: true }).success)
+  assert(!configSchema.safeParse({ ...defaults, relayOnly: true }).success)
   assert.equal(defaults.password, '')
 })

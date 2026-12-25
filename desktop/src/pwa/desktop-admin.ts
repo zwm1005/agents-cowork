@@ -1,7 +1,7 @@
 import { connect } from 'node:net'
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
-import { invitation, phoneList, phoneDecision, type PhoneState } from './management'
+import { adminMessageLimit, invitation, phoneList, phoneDecision, type PhoneState } from './management'
 
 // 主进程独占本机管理套接字。渲染进程不能指定路径、读取密钥或执行命令。
 export class PhoneAdmin {
@@ -23,7 +23,7 @@ export class PhoneAdmin {
       client.on('data', (chunk) => {
         // 已绑定多台设备时，响应还包括本机可授权工作区的名称和目录提示。
         bytes += Buffer.byteLength(chunk)
-        if (bytes > 2 * 1024 * 1024) {
+        if (bytes > adminMessageLimit) {
           fail()
           return
         }
@@ -39,9 +39,9 @@ export class PhoneAdmin {
     })
   }
 
-  async read(): Promise<PhoneState> {
+  async read(refresh = false): Promise<PhoneState> {
     try {
-      return phoneList.parse(await this.send(['list']))
+      return phoneList.parse(await this.send(refresh ? ['list', true] : ['list']))
     } catch {
       return { error: existsSync(join(this.directory, 'mac.json')) ? 'offline' : 'unconfigured' }
     }

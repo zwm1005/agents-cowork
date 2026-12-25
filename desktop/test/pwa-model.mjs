@@ -1,5 +1,6 @@
 // 两轮测试只访问回环地址，使用临时 CODEX_HOME 和工作区。
 import { spawn } from 'node:child_process'
+import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -117,4 +118,45 @@ export async function localModel(t, home, cwd, beforeResponse, commands) {
   const projectId = await createProject(binary, home, cwd)
 
   return { requests, projectId, cfg }
+}
+
+// 使用另一条独立 stdio 连接模拟桌面端。只向临时 CODEX_HOME 请求读历史和恢复会话。
+export async function desktop(home, cwd) {
+  const child = spawn(binary, ['app-server', '--stdio'], {
+    cwd,
+    env: { CODEX_HOME: home, HOME: home, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
+    stdio: ['pipe', 'pipe', 'ignore'],
+  })
+  const exited = once(child, 'close')
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  let id = 0
+  async function call(method, params) {
+    const next = ++id
+    child.stdin.write(JSON.stringify({ method, params, id: next }) + '\n')
+    for (;;) {
+      const { value, done } = await lines.next()
+      assert.ok(!done, '桌面端连接中断')
+      const msg = JSON.parse(value)
+      if (!msg.method && msg.id === next) {
+        assert.equal(msg.error, undefined)
+        return msg.result
+      }
+    }
+  }
+  async function close() {
+    child.stdin.end()
+    child.kill()
+    await exited
+  }
+  try {
+    await call('initialize', {
+      clientInfo: { name: 'test_desktop', version: '1.0' },
+      capabilities: { experimentalApi: true },
+    })
+    child.stdin.write(JSON.stringify({ method: 'initialized', params: {} }) + '\n')
+    return { call, close }
+  } catch (error) {
+    await close()
+    throw error
+  }
 }

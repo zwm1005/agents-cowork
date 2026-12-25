@@ -13,6 +13,7 @@ import {
   X,
 } from '@phosphor-icons/react'
 import qrcode from 'qrcode-generator'
+import { workspaceLimit } from './management'
 import type {
   DshAccess,
   Invitation,
@@ -186,14 +187,18 @@ function StartPairing({ windows }: { windows?: boolean }) {
 }
 
 function DeviceRow({
+  share,
+  postingAvailable,
   device,
   busy,
   decide,
   manage,
 }: {
+  postingAvailable?: boolean
   device: PhoneDevice
   busy: boolean
   decide: (choice: PhoneDecision) => void
+  share?: () => void
   manage: () => void
 }) {
   const [confirming, setConfirming] = useState(false)
@@ -242,6 +247,76 @@ function DeviceRow({
           )}
         </div>
       )}
+      {share && device.boundAt && !confirming && (
+        <button className="ph-link" disabled={busy} onClick={share}>
+          刷新工作区共享范围
+        </button>
+      )}
+      {postingAvailable && !confirming && device.boundAt && device.pairing && (
+        <label className="ph-publish">
+          <input
+            type="checkbox"
+            checked={!!device.posting}
+            disabled={busy}
+            onChange={(e) =>
+              decide({
+                action: 'posting',
+                id: device.id,
+                boundAt: device.boundAt!,
+                pairing: device.pairing!,
+                previous: device.posting,
+                allow: e.target.checked,
+              })
+            }
+          />
+          <span>
+            允许手机发群消息<small>仅向已连接协作群的在线成员发送文字，不能读取群历史。</small>
+          </span>
+        </label>
+      )}
+      {postingAvailable &&
+        !confirming &&
+        device.boundAt &&
+        device.pairing &&
+        (['reading', 'dispatching'] as const).map((permission) => (
+          <label key={permission} className="ph-publish">
+            <input
+              type="checkbox"
+              checked={!!device[permission]}
+              disabled={busy || (permission === 'dispatching' && !device.reading)}
+              onChange={(e) => {
+                const allow = e.target.checked
+                if (
+                  allow &&
+                  !window.confirm(
+                    permission === 'reading'
+                      ? '允许这台手机查看已连接的协作群和个人群的群消息、成员及 Agent 问答？不包含私信。'
+                      : '允许这台手机向已连接群的 Agent 派单？任务按所在群的权限执行，协作群的问答对全群可见。'
+                  )
+                ) {
+                  return
+                }
+                decide({
+                  action: 'posting',
+                  permission,
+                  id: device.id,
+                  boundAt: device.boundAt!,
+                  pairing: device.pairing!,
+                  previous: device[permission],
+                  allow,
+                })
+              }}
+            />
+            <span>
+              {permission === 'reading' ? '查看群聊和历史（含个人群）' : '允许向群内 Agent 派单'}
+              <small>
+                {permission === 'reading'
+                  ? '不含私信，关闭时同时撤销派单。'
+                  : '需先允许查看群聊，保留各群已有授权。'}
+              </small>
+            </span>
+          </label>
+        ))}
     </div>
   )
 }
@@ -293,6 +368,13 @@ function AccessEditor(props: Parameters<typeof RemoteAccess>[0]) {
   )
 }
 
+function matchWorkspace(search: string, workspace: PhoneWorkspace | undefined, id: string) {
+  const name = workspace
+    ? workspace.name + ' ' + workspace.directoryHint
+    : '暂不可用的工作区 ' + id.slice(0, 10)
+  return name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())
+}
+
 function DshEditor({ device, list, busy, back, decide }: Parameters<typeof RemoteAccess>[0]) {
   const previous = device.dsh ?? { read: [], remote: [] }
   const [next, update] = useState(previous)
@@ -315,7 +397,9 @@ function DshEditor({ device, list, busy, back, decide }: Parameters<typeof Remot
       </div>
     )
   }
-  const available = new Map(list.dshWorkspaces?.map((w) => [w.fingerprint, w]))
+  const available = new Map(
+    list.dshStatus === 'ready' ? list.dshWorkspaces?.map((w) => [w.fingerprint, w]) : []
+  )
   const level = (access: DshAccess, id: string) =>
     access.remote.includes(id) ? 'run' : access.read.includes(id) ? 'read' : 'off'
   const labels = { off: '不共享', read: '仅查看', run: '可执行' }
@@ -327,25 +411,25 @@ function DshEditor({ device, list, busy, back, decide }: Parameters<typeof Remot
       (next.remote.includes(id) && !previous.remote.includes(id))
   )
   const missing = additions.some((id) => !available.has(id))
-  const filtered = all.filter((id) => {
-    const w = available.get(id)
-    return (
-      !w ||
-      (w.name + ' ' + w.directoryHint)
-        .toLocaleLowerCase()
-        .includes(search.trim().toLocaleLowerCase())
-    )
-  })
-  function change(id: string, value: string) {
-    const read = next.read.filter((current) => current !== id)
-    const remote = next.remote.filter((current) => current !== id)
-    if (value !== 'off') {
-      read.push(id)
+  const filtered = all.filter((id) => matchWorkspace(search, available.get(id), id))
+  const scope = search.trim() ? '搜索结果' : '全部'
+  function change(ids: string[], value: string) {
+    const read = new Set(next.read)
+    const remote = new Set(next.remote)
+    for (const id of ids) {
+      if (value === 'off') {
+        remote.delete(id)
+        read.delete(id)
+      } else if (available.has(id)) {
+        read.add(id)
+        if (value === 'run') {
+          remote.add(id)
+        } else {
+          remote.delete(id)
+        }
+      }
     }
-    if (value === 'run') {
-      remote.push(id)
-    }
-    update({ read, remote })
+    update({ read: [...read], remote: [...remote] })
   }
   return (
     <>
@@ -413,6 +497,27 @@ function DshEditor({ device, list, busy, back, decide }: Parameters<typeof Remot
               </button>
             )}
           </div>
+          <div className="ph-batch" role="group" aria-label="批量设置 DeepSeek 权限">
+            <span>
+              {scope} · {filtered.length} 项
+            </span>
+            {(['off', 'read', 'run'] as const).map((value) => (
+              <button
+                type="button"
+                key={value}
+                aria-label={scope + '设为' + labels[value]}
+                disabled={
+                  busy ||
+                  !filtered.some(
+                    (id) => (value === 'off' || available.has(id)) && level(next, id) !== value
+                  )
+                }
+                onClick={() => change(filtered, value)}
+              >
+                {labels[value]}
+              </button>
+            ))}
+          </div>
           <div className="ph-workspaces" role="group" aria-label="DeepSeek 工作区权限">
             {filtered.map((id) => (
               <label key={id}>
@@ -420,7 +525,7 @@ function DshEditor({ device, list, busy, back, decide }: Parameters<typeof Remot
                 <select
                   value={level(next, id)}
                   disabled={busy}
-                  onChange={(e) => change(id, e.currentTarget.value)}
+                  onChange={(e) => change([id], e.currentTarget.value)}
                 >
                   <option value="off">不共享</option>
                   <option value="read" disabled={!available.has(id)}>
@@ -437,6 +542,9 @@ function DshEditor({ device, list, busy, back, decide }: Parameters<typeof Remot
         </>
       )}
       {missing && <p role="alert">工作区已变化，请重新核对授权。</p>}
+      {next.read.length > workspaceLimit && (
+        <p role="alert">最多共享 {workspaceLimit} 个工作区。</p>
+      )}
       <div className="ph-controls">
         <button type="button" disabled={busy} onClick={() => (reviewing ? review(false) : back())}>
           {reviewing ? '返回修改' : '取消'}
@@ -445,7 +553,7 @@ function DshEditor({ device, list, busy, back, decide }: Parameters<typeof Remot
           key={reviewing ? 'apply' : 'review'}
           type="button"
           className="primary"
-          disabled={busy || missing || !changed.length}
+          disabled={busy || missing || next.read.length > workspaceLimit || !changed.length}
           onClick={() =>
             reviewing
               ? decide({ action: 'dsh', id: device.id, boundAt, previous, next })
@@ -460,6 +568,100 @@ function DshEditor({ device, list, busy, back, decide }: Parameters<typeof Remot
 }
 
 // 保留打开时的绑定版本与原授权，后台刷新不能把尚未确认的选择覆盖到其他绑定上。
+function ShareEditor({ device, list, busy, back, decide }: Parameters<typeof RemoteAccess>[0]) {
+  const [snapshot] = useState(list)
+  const previous = device.read ?? snapshot.defaultRead ?? []
+  const [selected, set] = useState(() => new Set(previous))
+  const [review, show] = useState(false)
+  const [search, filter] = useState('')
+  const candidates = new Map(snapshot.candidates?.map((p) => [p.fingerprint, p]))
+  const ids = [...new Set([...previous, ...candidates.keys()])]
+  const different = ids.filter((id) => previous.includes(id) !== selected.has(id))
+  const current = list.devices.find(
+    (d) => d.id === device.id && d.boundAt === device.boundAt && d.pairing === device.pairing
+  )
+  const stale =
+    !current ||
+    !snapshot.shareToken ||
+    snapshot.shareToken !== list.shareToken ||
+    JSON.stringify(current.read) !== JSON.stringify(device.read) ||
+    JSON.stringify(current.remote) !== JSON.stringify(device.remote)
+  return (
+    <section className="ph-remote">
+      {identity(device)}
+      <p>
+        仅更新这台手机的 Codex
+        只读范围，包含所选项目的历史会话。新增项目默认不选，取消共享将撤销对应执行权限。
+      </p>
+      {!review && (
+        <input
+          type="search"
+          aria-label="查找共享工作区"
+          placeholder="搜索工作区"
+          value={search}
+          onChange={(e) => filter(e.target.value)}
+        />
+      )}
+      <div className="ph-workspaces">
+        {(review
+          ? different
+          : ids.filter((id) => matchWorkspace(search.toLowerCase(), candidates.get(id), id))
+        ).map((id) => (
+          <label key={id}>
+            {review ? (
+              <b>{selected.has(id) ? '新增仅查看' : '取消共享'}</b>
+            ) : (
+              <input
+                type="checkbox"
+                checked={selected.has(id)}
+                disabled={busy || !!stale}
+                onChange={() => {
+                  const next = new Set(selected)
+                  if (!next.delete(id)) {
+                    next.add(id)
+                  }
+                  set(next)
+                }}
+              />
+            )}
+            <WorkspaceName workspace={candidates.get(id)} fingerprint={id} />
+          </label>
+        ))}
+      </div>
+      {stale && <p role="alert">共享范围已变化，请返回设备列表重新核对。</p>}
+      {selected.size > workspaceLimit && (
+        <p role="alert">最多共享 {workspaceLimit} 个工作区，请缩小选择范围。</p>
+      )}
+      <div className="ph-line">
+        <button disabled={busy} onClick={() => (review ? show(false) : back())}>
+          返回
+        </button>
+        <button
+          className="primary"
+          disabled={busy || !!stale || !different.length || selected.size > workspaceLimit}
+          onClick={() => {
+            if (!review) {
+              show(true)
+              return
+            }
+            decide({
+              action: 'share',
+              id: device.id,
+              boundAt: device.boundAt!,
+              pairing: device.pairing,
+              token: snapshot.shareToken!,
+              previous,
+              read: [...selected],
+              remote: device.remote ?? [],
+            })
+          }}
+        >
+          {review ? '确认共享' : '核对共享范围'}
+        </button>
+      </div>
+    </section>
+  )
+}
 function RemoteAccess({
   device,
   list,
@@ -476,6 +678,10 @@ function RemoteAccess({
   const [search, setSearch] = useState('')
   const [reviewing, setReviewing] = useState(false)
   const [selected, setSelected] = useState(() => new Set(device.remote))
+  const [queued, markQueue] = useState(() => new Set(device.queue))
+  const queue = [...queued].filter((id) => selected.has(id))
+  const addedQueue = queue.filter((id) => !device.queue?.includes(id))
+  const removedQueue = (device.queue ?? []).filter((id) => !queue.includes(id))
   const previous = device.remote ?? []
   const granted = new Set(previous)
   const current = list.devices.find((d) => d.id === device.id && d.boundAt === device.boundAt)
@@ -484,6 +690,7 @@ function RemoteAccess({
     !boundAt ||
     !current ||
     current.account !== device.account ||
+    JSON.stringify(current.queue ?? []) !== JSON.stringify(device.queue ?? []) ||
     (current.remote?.length ?? 0) !== granted.size ||
     current.remote?.some((id) => !granted.has(id))
   ) {
@@ -497,23 +704,35 @@ function RemoteAccess({
       </div>
     )
   }
-  const available = new Map(list.workspaces?.map((w) => [w.fingerprint, w]))
+  const available = new Map(
+    list.workspaces
+      ?.filter(
+        (w) =>
+          !(device.read ?? list.defaultRead) ||
+          (device.read ?? list.defaultRead)?.includes(w.fingerprint)
+      )
+      .map((w) => [w.fingerprint, w])
+  )
   const added = [...selected].filter((id) => !granted.has(id))
   const removed = previous.filter((id) => !selected.has(id))
   const missing = added.some((id) => !available.has(id))
   const needle = search.trim().toLocaleLowerCase()
-  const rows = [...new Set([...previous, ...available.keys()])].filter((id) => {
-    const workspace = available.get(id)
-    return (
-      !needle ||
-      (workspace
-        ? workspace.name + ' ' + workspace.directoryHint
-        : '暂不可用的工作区 ' + id.slice(0, 10)
-      )
-        .toLocaleLowerCase()
-        .includes(needle)
-    )
-  })
+  const rows = [...new Set([...previous, ...available.keys(), ...selected])].filter((id) =>
+    matchWorkspace(needle, available.get(id), id)
+  )
+  // 保存此刻的具体选择，轮询发现的其他项目不会随之获得权限。
+  function batch(enable: boolean) {
+    const next = new Set(selected)
+    for (const id of rows) {
+      if (!enable) {
+        next.delete(id)
+      } else if (available.has(id)) {
+        next.add(id)
+      }
+    }
+    setSelected(next)
+  }
+  const overLimit = selected.size > workspaceLimit
   function toggle(id: string) {
     const next = new Set(selected)
     if (next.has(id)) {
@@ -553,6 +772,22 @@ function RemoteAccess({
           </div>
           <div className="ph-line ph-count">
             <span aria-live="polite">已选 {selected.size} 个工作区</span>
+            <button
+              type="button"
+              className="ph-link"
+              disabled={busy || !rows.some((id) => available.has(id) && !selected.has(id))}
+              onClick={() => batch(true)}
+            >
+              {needle ? '全选搜索结果' : '全选'}
+            </button>
+            <button
+              type="button"
+              className="ph-link"
+              disabled={busy || !rows.some((id) => selected.has(id))}
+              onClick={() => batch(false)}
+            >
+              {needle ? '取消选择搜索结果' : '取消全选'}
+            </button>
             {previous.length > 0 && (
               <button
                 type="button"
@@ -578,7 +813,7 @@ function RemoteAccess({
                 <input
                   type="checkbox"
                   checked={selected.has(id)}
-                  disabled={busy}
+                  disabled={busy || (!available.has(id) && !selected.has(id))}
                   onChange={() => toggle(id)}
                 />
                 <WorkspaceName workspace={available.get(id)} fingerprint={id} />
@@ -586,6 +821,44 @@ function RemoteAccess({
             ))}
             {!rows.length && available.size > 0 && <p>没有匹配的工作区</p>}
           </div>
+          {list.queueAvailable && selected.size > 0 && (
+            <details className="ph-reuse-note">
+              <summary>允许原会话排队 · {queue.length} 个工作区</summary>
+              <p>仅在手机主动选择后等待原会话空闲。等待期间可撤回，服务重启后不自动补发。</p>
+              {rows
+                .filter((id) => selected.has(id))
+                .map((id) => (
+                  <label key={id}>
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={queued.has(id)}
+                      onChange={(e) => {
+                        const next = new Set(queued)
+                        if (e.target.checked) {
+                          next.add(id)
+                        } else {
+                          next.delete(id)
+                        }
+                        markQueue(next)
+                      }}
+                    />
+                    <WorkspaceName workspace={available.get(id)} fingerprint={id} />
+                  </label>
+                ))}
+            </details>
+          )}
+          {selected.size > 0 && (
+            <p className="ph-reuse-note">
+              {list.desktopReuse === 'detected'
+                ? '已检测到共享服务。手机续聊时会自动尝试复用其中已打开的空闲会话。'
+                : list.desktopReuse === 'unavailable'
+                  ? '已开启自动复用。当前未检测到可接入的 Codex 共享服务，桌面独占会话时可在手机上选择「带上下文继续」。'
+                  : list.desktopReuse === 'unsupported'
+                    ? '当前平台无法接入桌面独占的会话。遇到占用时可在手机上选择「带上下文继续」。'
+                    : '本机手机服务版本较旧，更新服务后可使用新版续聊功能。'}
+            </p>
+          )}
         </>
       ) : (
         <>
@@ -597,15 +870,29 @@ function RemoteAccess({
               </p>
             )}
             {removed.length > 0 && <p>撤销后，这台手机仍能查看相关会话。</p>}
+            {added.length > 0 &&
+              (list.desktopReuse === 'detected' || list.desktopReuse === 'unavailable') && (
+                <p>
+                  续聊时会自动尝试复用本机 Codex
+                  共享服务中权限和审批策略一致的空闲会话。手机任务可使用原会话的网络和工具，包括已启用的
+                  MCP 和插件。手机和电脑都能审批同一项操作。
+                </p>
+              )}
             <p>保存权限会停止这台手机正在执行的任务，已完成的改动会保留。</p>
           </div>
           <div className="ph-changes">
+            {changes('允许原会话排队', addedQueue)}
+            {changes('撤销原会话排队', removedQueue)}
+            {!!addedQueue.length && (
+              <p>手机离线后仍可能执行。仅在原会话可用且权限有效时发送，已执行的修改无法撤回。</p>
+            )}
             {changes('新增执行与审批', added)}
             {changes('恢复只读', removed)}
           </div>
         </>
       )}
-      {missing && <p role="alert">工作区列表已变化，请返回设备列表后重新选择。</p>}
+      {missing && <p role="alert">部分工作区已不可用，请取消对应选择。</p>}
+      {overLimit && <p role="alert">最多授权 {workspaceLimit} 个工作区，请缩小选择范围。</p>}
       <div className="ph-controls">
         <button
           type="button"
@@ -625,19 +912,31 @@ function RemoteAccess({
             key="apply"
             type="button"
             className="primary"
-            disabled={busy || missing}
+            disabled={busy || missing || overLimit}
             onClick={() =>
-              decide({ action: 'remote', id: device.id, boundAt, previous, remote: [...selected] })
+              decide({
+                action: 'remote',
+                id: device.id,
+                boundAt,
+                previous,
+                remote: [...selected],
+                ...(list.queueAvailable ? { previousQueue: device.queue ?? [], queue } : {}),
+              })
             }
           >
-            {added.length ? '确认授权' : '确认撤销'}
+            {added.length || addedQueue.length ? '确认授权' : '确认撤销'}
           </button>
         ) : (
           <button
             key="review"
             type="button"
             className="primary"
-            disabled={busy || missing || !(added.length || removed.length)}
+            disabled={
+              busy ||
+              missing ||
+              overLimit ||
+              !(added.length || removed.length || addedQueue.length || removedQueue.length)
+            }
             onClick={() => setReviewing(true)}
           >
             核对权限
@@ -649,15 +948,22 @@ function RemoteAccess({
 }
 
 export function PhonePairing({
+  deviceTarget,
+  buttonTarget,
+  pendingChanged,
   initiallyOpen,
   windows,
 }: {
+  deviceTarget?: HTMLElement | null
+  buttonTarget: HTMLElement | null
+  pendingChanged: (count: number) => void
   initiallyOpen?: boolean
   windows?: boolean
 }) {
   const [open, setOpen] = useState(!!initiallyOpen)
   const [state, setState] = useState<PhoneState>()
   const [editing, setEditing] = useState<PhoneDevice>()
+  const [sharing, share] = useState(false)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [starting, setStarting] = useState(false)
@@ -751,6 +1057,33 @@ export function PhonePairing({
     }
     setRefresh((n) => n + 1)
   }
+  async function openSharing(device: PhoneDevice) {
+    if (running.current) {
+      return
+    }
+    running.current = true
+    setBusy(true)
+    setNotice('')
+    try {
+      const result = await desktop.phoneState(true)
+      const current =
+        !('error' in result) &&
+        result.devices.find(
+          (d) => d.id === device.id && d.boundAt === device.boundAt && d.pairing === device.pairing
+        )
+      if ('error' in result || !current || !result.shareToken || !dialog.current?.open) {
+        throw Error()
+      }
+      setState(result)
+      share(true)
+      setEditing(current)
+    } catch {
+      setNotice('共享范围已变化，请返回设备列表重新核对。')
+    } finally {
+      running.current = false
+      setBusy(false)
+    }
+  }
   async function decide(choice: PhoneDecision) {
     if (running.current) {
       return
@@ -763,6 +1096,17 @@ export function PhonePairing({
       if (!ok) {
         setNotice('请求或绑定状态已变更，请重新核对。')
         previous.current = undefined
+      } else if (choice.action === 'share') {
+        previous.current = undefined
+        setNotice('已更新这台手机的只读范围，请在手机上同步。新增项目的执行与审批需单独授权。')
+      } else if (choice.action === 'posting') {
+        setNotice(
+          choice.permission
+            ? '群聊权限已更新，请在手机上同步。'
+            : choice.allow
+              ? '已允许这台手机发群消息，请在手机上同步。'
+              : '已关闭群消息发送权限。'
+        )
       } else if (choice.action === 'dsh') {
         previous.current = undefined
         setNotice(
@@ -802,19 +1146,63 @@ export function PhonePairing({
   const list = state && !('error' in state) ? state : undefined
   const count = list?.pending.filter((p) => !p.approved).length || 0
   const unconfigured = state && 'error' in state && state.error === 'unconfigured'
+  const devices = list && list.devices.length > 0 && (
+    <section className="ph-bound">
+      <h3>
+        已绑定设备 <span>{list.devices.length}</span>
+      </h3>
+      {list.devices.map((d) => (
+        <DeviceRow
+          postingAvailable={list.postingAvailable}
+          key={d.id + (d.boundAt || 0)}
+          device={d}
+          busy={busy}
+          decide={decide}
+          share={
+            list.shareToken
+              ? () => {
+                  setOpen(true)
+                  void openSharing(d)
+                }
+              : undefined
+          }
+          manage={() => {
+            setOpen(true)
+            share(false)
+            setNotice('')
+            setEditing(d)
+          }}
+        />
+      ))}
+    </section>
+  )
+  useEffect(() => pendingChanged(count), [count, pendingChanged])
   return (
     <>
-      <button type="button" className="settings" id="phone-pairing" onClick={() => setOpen(true)}>
-        <DeviceMobile size={19} />
-        手机配对
-        {count > 0 ? (
-          <small className="ph-badge">{count} 待核对</small>
-        ) : list?.pending.length ? (
-          <small>待手机确认</small>
-        ) : list?.devices.length ? (
-          <small>已绑定 {list.devices.length}</small>
-        ) : null}
-      </button>
+      {deviceTarget &&
+        !open &&
+        createPortal(
+          <div className="phone-inline">
+            {devices}
+            {notice && <p role="status">{notice}</p>}
+          </div>,
+          deviceTarget
+        )}
+      {buttonTarget &&
+        createPortal(
+          <button type="button" id="phone-pairing" onClick={() => setOpen(true)}>
+            <DeviceMobile size={19} />
+            手机配对
+            {count > 0 ? (
+              <small className="ph-badge">{count} 待核对</small>
+            ) : list?.pending.length ? (
+              <small>待手机确认</small>
+            ) : list?.devices.length ? (
+              <small>已绑定 {list.devices.length}</small>
+            ) : null}
+          </button>,
+          buttonTarget
+        )}
       {open &&
         createPortal(
           <dialog
@@ -854,7 +1242,9 @@ export function PhonePairing({
                     <ArrowLeft size={18} />
                   </button>
                 )}
-                <h2 id="ph-title">{editing ? '管理执行权限' : '手机配对'}</h2>
+                <h2 id="ph-title">
+                  {editing ? (sharing ? '刷新工作区共享范围' : '管理执行权限') : '手机配对'}
+                </h2>
               </div>
               <button
                 type="button"
@@ -873,13 +1263,23 @@ export function PhonePairing({
               {!state ? (
                 <p role="status">正在读取设备…</p>
               ) : list && editing ? (
-                <AccessEditor
-                  device={editing}
-                  list={list}
-                  busy={busy}
-                  decide={decide}
-                  back={() => setEditing(undefined)}
-                />
+                sharing ? (
+                  <ShareEditor
+                    device={editing}
+                    list={list}
+                    back={() => setEditing(undefined)}
+                    busy={busy}
+                    decide={decide}
+                  />
+                ) : (
+                  <AccessEditor
+                    device={editing}
+                    list={list}
+                    busy={busy}
+                    decide={decide}
+                    back={() => setEditing(undefined)}
+                  />
+                )
               ) : list ? (
                 <>
                   <div className="ph-access">
@@ -893,32 +1293,14 @@ export function PhonePairing({
                   ))}
                   {list.connected === false ? (
                     <p role="status" className="ph-offline">
-                       {services.mobile === 'https://mobile.invalid/cowork/'
+                      {services.mobile === 'https://mobile.invalid/cowork/'
                         ? '未配置手机网关。请按仓库的自托管说明配置手机服务地址并重新构建。'
                         : '正在连接手机网关，请保持电脑联网。连接恢复后会自动重试。'}
                     </p>
                   ) : (
                     !list.pending.length && <StartPairing windows={windows} />
                   )}
-                  {list.devices.length > 0 && (
-                    <section className="ph-bound">
-                      <h3>
-                        已绑定设备 <span>{list.devices.length}</span>
-                      </h3>
-                      {list.devices.map((d) => (
-                        <DeviceRow
-                          key={d.id + (d.boundAt || 0)}
-                          device={d}
-                          busy={busy}
-                          decide={decide}
-                          manage={() => {
-                            setNotice('')
-                            setEditing(d)
-                          }}
-                        />
-                      ))}
-                    </section>
-                  )}
+                  {devices}
                 </>
               ) : (
                 <section className="ph-offline">

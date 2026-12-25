@@ -7,6 +7,7 @@ import type { Cipher } from './store'
 import type { Item, SavedRoom } from '../protocol'
 import { canMove, transitions, type State } from './model'
 import type { Infer } from '../app-runner'
+import type { AnalyzeOnly } from '../agents/readonly-host'
 import { taskID } from '../protocol'
 import { digest, memberCredential } from './work-access'
 import { designated, workRequest } from './intake'
@@ -94,7 +95,8 @@ export class WorkClient {
     private selected: (room: SavedRoom) => boolean,
     private infer: Infer,
     private request = fetch,
-    private memberBase = services.tasks
+    private memberBase = services.tasks,
+    private analyzeOnly?: AnalyzeOnly
   ) {}
   private storage() {
     if (!this.db) {
@@ -190,7 +192,7 @@ export class WorkClient {
   }
   // 只在本人发出新消息时调用。历史、接收端、私信和追问均不能触发补建。
   capture(room: SavedRoom, m: Item) {
-    if (!m.mine || m.restored || m.cancelled) {
+    if (!m.mine || m.fromMobile || m.restored || m.cancelled) {
       return
     }
     try {
@@ -543,13 +545,21 @@ export class WorkClient {
           .map((e) => '第' + e.round + '轮 ' + e.body)
           .join('\n')
           .slice(-8000)
-      const result = await this.infer(
-        'work',
-        { message, snippets: [] },
-        abort.signal,
-        undefined,
-        activity.update
-      )
+      const result = this.analyzeOnly
+        ? await this.analyzeOnly(
+            { entry: 'board', principal: room.self, scopeId: room.id, grantRevision: data.version },
+            { purpose: 'boardDraft', requestId: run + '.' + data.version, text: message },
+            abort.signal,
+            () => !this.closed && this.selected(room),
+            activity.update
+          )
+        : await this.infer(
+            'work',
+            { message, snippets: [] },
+            abort.signal,
+            undefined,
+            activity.update
+          )
       abort.signal.throwIfAborted()
       if (!('summary' in result) || (await verify()).version !== data.version) {
         throw Error('任务状态已变化，请重新核对')

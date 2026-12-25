@@ -14,10 +14,11 @@ import {
 } from './protocol'
 import { needsInput, type Conversation, type Grant } from './conversation'
 import { modelQuestion } from './question'
+import { protectPending } from './auto-reply'
 import { chmodSync } from 'node:fs'
 
 // 旧版仅保存本机 Codex 的线程。新绑定也能标识尚未启动线程的澄清轮次和临时分析。
-export type Binding = { device: string; root: string } & (
+export type Binding = { device: string; root: string; revision?: number } & (
   ResumeTarget | { local: boolean; dshFingerprint?: string; first: string; resume?: ResumeTarget }
 )
 function excerpt(text: string) {
@@ -89,7 +90,8 @@ export class History {
     room: string,
     changes: Item[],
     origin?: (item: Item) => string | undefined,
-    auto?: Observation
+    auto?: Observation,
+    selfName?: string
   ) {
     const db = this.db
     const arrivals: { peer: string; key: string; title: string }[] = []
@@ -97,7 +99,8 @@ export class History {
     ON CONFLICT(room,id) DO UPDATE SET body=excluded.body`)
     db.exec('BEGIN IMMEDIATE')
     try {
-      for (const item of changes) {
+      for (const change of changes) {
+        const item = protectPending(change)
         validate(item)
         const old = this.get(room, item.id)
         if (
@@ -118,21 +121,33 @@ export class History {
           throw Error('消息编号或内容冲突')
         }
         const target = item.mine && item.viaCodex ? origin?.(item) : undefined
-        // 仅记录新私信和首次收到的回复。状态更新、历史恢复和重发不重复提醒。
+        // 仅记录首次收信和首次收到的回复。状态更新、历史恢复和重发不重复提醒。
         if (
-          item.type === 'task' &&
           item.peer &&
-          !item.sample &&
           !item.cancelled &&
-          !item.restored
+          !item.restored &&
+          !(item.type === 'task' && item.sample)
         ) {
-          if (!item.mine && !old && (item.replyTo || (item.intent ?? item.hint) !== 'chat')) {
+          if (!item.mine && !old) {
             arrivals.push({
               peer: item.peer,
               key: 'message-' + item.id,
-              title: item.replyTo ? '收到新的补充或追问' : '收到新任务',
+              title:
+                item.type === 'chat'
+                  ? selfName &&
+                    item.text
+                      .match(/^\[提醒 ([^\]]+)\](?: |$)/)?.[1]
+                      .split('、')
+                      .includes(selfName)
+                    ? '有人在群里提醒你'
+                    : '收到群消息'
+                  : item.replyTo
+                    ? '收到新的补充或追问'
+                    : (item.intent ?? item.hint) === 'chat'
+                      ? '收到新私信'
+                      : '收到新任务',
             })
-          } else if (item.mine && old && !old.result && item.result) {
+          } else if (item.type === 'task' && item.mine && old && !old.result && item.result) {
             arrivals.push({
               peer: item.peer,
               key: 'reply-' + item.id,
@@ -157,7 +172,14 @@ export class History {
     }
   }
   private parse(room: string, row: Record<string, unknown>) {
-    const item = this.open<Item>(room, String(row.id), row.body)
+    const saved = this.open<Item>(room, String(row.id), row.body)
+    const item = protectPending(saved)
+    if (item !== saved) {
+      // 只更新旧记录的密封正文，保留发送顺序、原始来源和消息冲突检查。
+      this.db
+        .prepare('UPDATE messages SET body=? WHERE room=? AND id=? AND body=?')
+        .run(this.seal(room, item.id, item), room, item.id, row.body as Uint8Array)
+    }
     if (row.notice) {
       item.notification = row.notice === 'queued' ? 'queued' : 'unavailable'
     }
@@ -199,13 +221,15 @@ export class History {
   remember(q: AutoInput, grant: Grant, resume?: ResumeTarget) {
     const parent = q.replyTo ? this.binding(q.room, q.replyTo) : undefined
     const first = parent && 'first' in parent ? parent.first : (q.replyTo ?? q.id)
-    this.bind(q.room, q.id, { ...grant, device: q.device, first, resume })
+    const { mcp: _tools, ...binding } = grant
+    this.bind(q.room, q.id, { ...binding, device: q.device, first, resume })
   }
   private exchange(q: AutoInput, grant: Grant, id: string, b = this.binding(q.room, id)) {
     if (
       !b ||
       b.device !== q.device ||
       b.root !== grant.root ||
+      b.revision !== grant.revision ||
       ('local' in b
         ? b.local !== grant.local || b.dshFingerprint !== grant.dshFingerprint
         : !grant.local || grant.dshFingerprint)
@@ -217,7 +241,7 @@ export class History {
     if (
       !item ||
       item.type !== 'task' ||
-      item.mine ||
+      item.mine !== !!grant.personal ||
       item.sample ||
       item.cancelled ||
       item.project !== q.project ||

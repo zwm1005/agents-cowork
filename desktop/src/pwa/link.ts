@@ -7,6 +7,7 @@ import {
   hkdfSync,
   randomBytes,
   randomInt,
+  randomUUID,
   timingSafeEqual,
 } from 'node:crypto'
 import { z } from 'zod'
@@ -21,7 +22,16 @@ import {
 import { ExecutionFeed } from './execution-feed'
 import { remoteRequest, type RemoteTasks } from './remote'
 import {
+  announceRequest,
+  permissionFor,
+  phoneAgentRequest,
+  pairedDevice,
+  syncDevices,
+  type PhoneBridge,
+} from './agent-bridge'
+import {
   phoneDecision,
+  phoneDevice,
   pairingCode,
   type Invitation,
   phoneKind,
@@ -56,7 +66,7 @@ const readRequest = z
     code: pairingCode.optional(),
   })
   .strict()
-const request = z.union([readRequest, remoteRequest])
+const request = z.union([readRequest, remoteRequest, phoneAgentRequest, announceRequest])
 type Request = z.infer<typeof request>
 export type State = {
   scope: Scope
@@ -101,15 +111,25 @@ export class Link {
   private seen = new Map<string, number>()
   private pages = new Map<string, Page>()
   private busy = new Set<string>()
+  private agentRequests = new Set<string>()
+  private activeAgent = new Set<string>()
   constructor(
     private state: State,
     private save: (s: State) => void,
     private catalog: Pick<Catalog, 'list' | 'history' | 'snapshot'>,
     private tasks?: RemoteTasks,
-    private dsh?: DshReader
+    private dsh?: DshReader,
+    private sharedDetected?: () => boolean,
+    private bridge?: PhoneBridge
   ) {
     this.ecdh.setPrivateKey(state.mac, 'base64')
     this.publicKey = this.ecdh.getPublicKey('base64', 'uncompressed')
+    // 0.23.7 的 shared 名单已废弃。只保留原执行权限，不把旧名单并入 remote。
+    this.state = {
+      ...state,
+      devices: state.devices.map((device) => phoneDevice.parse(device)),
+    }
+    syncDevices(this.bridge, this.state.devices)
   }
 
   // 邀请码、核对码独立生成，避免与待确认的核对码或刚换掉的邀请重复。
@@ -171,12 +191,30 @@ export class Link {
     }
   }
 
-  private set(devices: Device[]) {
-    const next = { ...this.state, devices }
+  // 只读清单变化要废弃旧分页、快照和确认，但不打断执行权限未变的任务。
+  private executions = new WeakMap<Device, object>()
+  private execution(device: Device) {
+    let token = this.executions.get(device)
+    if (!token) {
+      token = {}
+      this.executions.set(device, token)
+    }
+    return token
+  }
+  private set(devices: Device[], scope = this.state.scope, readChange = false) {
+    const next = { ...this.state, devices, scope }
     this.save(next)
     for (const d of this.state.devices) {
       if (!devices.includes(d)) {
-        this.tasks?.revoke(d.id)
+        const replacement = devices.find((item) => item.id === d.id)
+        if (readChange && replacement && equalGrants(d.remote ?? [], replacement.remote ?? [])) {
+          this.executions.set(replacement, this.execution(d))
+        } else {
+          this.tasks?.revoke(d.id)
+        }
+        if (!replacement) {
+          this.activeAgent.delete(d.id)
+        }
         this.workspaces = undefined
         this.dshList = undefined
         for (const [key, page] of this.pages) {
@@ -187,28 +225,103 @@ export class Link {
       }
     }
     this.state = next
+    syncDevices(this.bridge, devices)
   }
 
-  private workspaces?: { until: number; projects: Project[] }
+  private async listCatalog() {
+    const preview = this.workspaces
+    try {
+      return await this.catalog.list()
+    } catch (error) {
+      // 枚举过程中切换账号也可能直接抛错，不能让原预览在恢复后继续签发授权。
+      if (this.workspaces?.token === preview?.token) {
+        this.workspaces = undefined
+      }
+      throw error
+    }
+  }
+
+  // 只有成功枚举且明确区分了暂不可读目录的完整清单，才可以收回已经删除的授权。
+  private reconcile(list: { owner: string; projects: Project[]; unreadable?: string[] }) {
+    const scope = this.state.scope
+    const preview = this.workspaces
+    if (
+      preview &&
+      (preview.owner !== list.owner ||
+        !equalGrants(
+          preview.projects.map((p) => p.fingerprint),
+          list.projects.filter((p) => Array.isArray(p.roots)).map((p) => p.fingerprint)
+        ))
+    ) {
+      this.workspaces = undefined
+    }
+    if (!list.unreadable || !scope.owner || list.owner !== scope.owner) {
+      return
+    }
+    const known = new Set([...list.unreadable, ...list.projects.map((p) => p.fingerprint)])
+    const projects = scope.projects.filter((f) => known.has(f))
+    const devices = this.state.devices.map((device) => {
+      const previous = device.read ?? scope.projects
+      const read = previous.filter((f) => known.has(f))
+      if (read.length === previous.length) {
+        return device
+      }
+      return {
+        ...device,
+        read,
+        queue: device.queue?.filter((f) => read.includes(f)),
+        remote: device.remote?.filter((f) => read.includes(f)),
+      }
+    })
+    if (
+      projects.length !== scope.projects.length ||
+      devices.some((d, i) => d !== this.state.devices[i])
+    ) {
+      this.set(devices, { ...scope, projects }, true)
+    }
+  }
+
+  private workspaces?: { until: number; projects: Project[]; owner: string; token: string }
 
   private dshList?: { until: number; projects: Project[] }
-  private async available() {
-    const list = await this.catalog.list()
+  private async available(device: Device) {
+    const list = await this.listCatalog()
+    this.reconcile(list)
     if (list.owner !== this.state.scope.owner) {
       throw new AccessLost()
     }
-    return list.projects.filter((p) => this.state.scope.projects.includes(p.fingerprint))
+    const ids = device.read ?? this.state.scope.projects
+    return list.projects.filter((p) => ids.includes(p.fingerprint))
   }
 
   // 名称和目录提示只经本机管理通道传给桌面端。执行时不使用此缓存。
-  async management() {
+  async management(refresh = false) {
     const current = () => this.admin('list', '')
     if (!this.tasks || !this.state.devices.length) {
       return current()
     }
-    if (!this.workspaces || this.workspaces.until < Date.now()) {
+    if (refresh || !this.workspaces || this.workspaces.until < Date.now()) {
       try {
-        this.workspaces = { projects: await this.available(), until: Date.now() + 15000 }
+        const listing = await this.listCatalog()
+        this.reconcile(listing)
+        const { projects, owner } = listing
+        if (this.state.scope.owner && owner !== this.state.scope.owner) {
+          throw new AccessLost()
+        }
+        const known = this.workspaces
+        this.workspaces = {
+          projects: projects.filter((p) => Array.isArray(p.roots)),
+          owner,
+          token:
+            known?.owner === owner &&
+            equalGrants(
+              known.projects.map((p) => p.fingerprint),
+              projects.map((p) => p.fingerprint)
+            )
+              ? known.token
+              : randomUUID(),
+          until: Date.now() + 15000,
+        }
       } catch {
         this.workspaces = undefined
       }
@@ -222,7 +335,24 @@ export class Link {
     }
     return {
       ...current(),
-      workspaces: this.workspaces && workspaces(this.workspaces.projects),
+      desktopReuse:
+        process.platform !== 'darwin'
+          ? 'unsupported'
+          : this.sharedDetected?.()
+            ? 'detected'
+            : 'unavailable',
+      shareToken: this.workspaces?.token,
+      candidates: this.workspaces && workspaces(this.workspaces.projects),
+      defaultRead: this.state.scope.projects.filter((id) => /^[a-f0-9]{64}$/.test(id)),
+      workspaces:
+        this.workspaces &&
+        workspaces(
+          this.workspaces.projects.filter(
+            (p) =>
+              this.state.scope.projects.includes(p.fingerprint) ||
+              this.state.devices.some((d) => d.read?.includes(p.fingerprint))
+          )
+        ),
       dshWorkspaces: this.dshList && workspaces(this.dshList.projects),
       dshStatus: !this.dsh ? 'unavailable' : this.dshList ? 'ready' : 'offline',
     }
@@ -276,37 +406,139 @@ export class Link {
   ) {
     const device = this.state.devices.find((d) => d.id === decision.id)
     const previous = device?.remote ?? []
+    const beforeQueue = device?.queue ?? []
+    const queue = decision.queue ?? beforeQueue.filter((id) => decision.remote.includes(id))
     if (
       !this.tasks ||
       !device ||
       device.boundAt !== decision.boundAt ||
-      previous.length !== decision.previous.length ||
-      previous.some((id) => !decision.previous.includes(id))
+      !equalGrants(previous, decision.previous) ||
+      (decision.queue !== undefined &&
+        (!decision.previousQueue || !equalGrants(beforeQueue, decision.previousQueue))) ||
+      queue.some((id) => !decision.remote.includes(id))
     ) {
       return { ok: false }
     }
-    const additions = decision.remote.filter((id) => !previous.includes(id))
+    const additions = decision.remote.filter(
+      (id) => !previous.includes(id) || (queue.includes(id) && !beforeQueue.includes(id))
+    )
     if (additions.length) {
       const deadline = Date.now() + 9000
-      const allowed = await this.available()
-      if (!connected() || Date.now() >= deadline) {
+      const allowed = await this.available(device)
+      if (Date.now() >= deadline) {
         return { ok: false }
       }
       if (!additions.every((id) => allowed.some((p) => p.fingerprint === id))) {
         return { ok: false }
       }
     }
-    if (!this.state.devices.includes(device)) {
+    if (!connected() || !this.state.devices.includes(device)) {
       return { ok: false }
     }
-    this.set(this.state.devices.map((d) => (d === device ? { ...d, remote: decision.remote } : d)))
+    this.set(
+      this.state.devices.map((d) =>
+        d === device
+          ? { ...d, remote: decision.remote, queue: queue.length ? queue : undefined }
+          : d
+      )
+    )
     return { ok: true }
   }
 
+  private async share(
+    cmd: Extract<import('./management').PhoneDecision, { action: 'share' }>,
+    connected: () => boolean
+  ) {
+    const device = this.state.devices.find((d) => d.id === cmd.id)
+    const preview = this.workspaces
+    const scope = this.state.scope
+    if (
+      !device ||
+      !this.tasks ||
+      !preview ||
+      preview.token !== cmd.token ||
+      device.boundAt !== cmd.boundAt ||
+      device.pairing !== cmd.pairing ||
+      !equalGrants(device.read ?? scope.projects, cmd.previous) ||
+      !equalGrants(device.remote ?? [], cmd.remote)
+    ) {
+      return { ok: false }
+    }
+    const added = cmd.read.filter((id) => !cmd.previous.includes(id))
+    const fresh = await this.listCatalog()
+    this.reconcile(fresh)
+    if (
+      !fresh.owner ||
+      fresh.owner !== preview.owner ||
+      !equalGrants(
+        preview.projects.map((p) => p.fingerprint),
+        fresh.projects.filter((p) => Array.isArray(p.roots)).map((p) => p.fingerprint)
+      ) ||
+      !added.every(
+        (id) =>
+          preview.projects.some((p) => p.fingerprint === id) &&
+          fresh.projects.some((p) => p.fingerprint === id)
+      )
+    ) {
+      return { ok: false }
+    }
+    if (
+      !connected() ||
+      scope !== this.state.scope ||
+      !this.state.devices.includes(device) ||
+      this.workspaces?.token !== cmd.token
+    ) {
+      return { ok: false }
+    }
+    const next = {
+      ...device,
+      read: cmd.read,
+      queue: device.queue?.filter((id) => cmd.read.includes(id) && cmd.remote.includes(id)),
+      remote: cmd.remote.filter((id) => cmd.read.includes(id)),
+    }
+    this.set(
+      this.state.devices.map((d) => (d === device ? next : d)),
+      scope.owner ? scope : { owner: preview.owner, projects: [] },
+      true
+    )
+    return { ok: true }
+  }
   // 同步核对请求和决定，避免过期核对码被新请求复用，或撤销了同一浏览器的新绑定。
   review(input: unknown, connected = () => true) {
     this.sweep()
     const decision = phoneDecision.parse(input)
+    if (decision.action === 'share') {
+      return this.share(decision, connected)
+    }
+    if (decision.action === 'posting') {
+      const field = decision.permission ?? 'posting'
+      const d = this.state.devices.find((row) => row.id === decision.id)
+      if (
+        !this.bridge ||
+        !this.tasks ||
+        !connected() ||
+        !d ||
+        d.pairing !== decision.pairing ||
+        d.boundAt !== decision.boundAt ||
+        d[field] !== decision.previous ||
+        Boolean(d[field]) === decision.allow ||
+        (field === 'dispatching' && decision.allow && !d.reading)
+      ) {
+        return { ok: false }
+      }
+      // 只轮换群发授权，不打断该设备已获准的工作区会话。
+      const patch = {
+        [field]: decision.allow ? randomUUID() : undefined,
+        ...(field === 'reading' && !decision.allow ? { dispatching: undefined } : {}),
+      }
+      this.save({
+        ...this.state,
+        devices: this.state.devices.map((item) => (item === d ? { ...item, ...patch } : item)),
+      })
+      Object.assign(d, patch)
+      syncDevices(this.bridge, this.state.devices)
+      return { ok: true }
+    }
     if (decision.action === 'dsh') {
       return this.grantDsh(decision, connected)
     }
@@ -337,6 +569,8 @@ export class Link {
     this.sweep()
     if (action === 'list') {
       return {
+        ...(this.tasks ? { queueAvailable: true } : {}),
+        ...(this.bridge && this.tasks ? { postingAvailable: true } : {}),
         projects: this.state.scope.projects.length,
         pending: [...this.pairs.values()],
         devices: this.state.devices,
@@ -433,7 +667,7 @@ export class Link {
   private async run(device: Device, req: Request, execute: boolean) {
     const { id } = device
     const { op } = req
-    const bound = this.state.devices.find((d) => d.id === id)
+    let bound = this.state.devices.find((d) => d.id === id)
     let pair = this.pairs.get(id)
     if (op === 'unlink') {
       this.pairs.delete(id)
@@ -465,7 +699,10 @@ export class Link {
         if (this.state.devices.length >= 8) {
           return { error: 'busy' }
         }
-        this.set([...this.state.devices, { ...device, kind: pair.kind, boundAt: Date.now() }])
+        this.set([
+          ...this.state.devices,
+          { ...device, kind: pair.kind, boundAt: Date.now(), pairing: randomUUID() },
+        ])
         this.pairs.delete(id)
         return { stage: 'bound' }
       }
@@ -482,10 +719,68 @@ export class Link {
       return { stage: 'bound' }
     }
     const changed = () =>
-      this.state.devices.some((d) => d.id === id && d.boundAt === bound.boundAt)
+      this.state.devices.some((d) => d.id === id && d.boundAt === bound!.boundAt)
         ? { error: 'busy' }
         : { stage: 'new' }
     const control = execute ? this.tasks : undefined
+    if (req.op === 'announce') {
+      const permission = permissionFor(bound, req)
+      const dispatch = bound.dispatching
+      if (!this.bridge || !control || !permission || !bound.pairing || !bound.boundAt) {
+        return { error: 'denied' }
+      }
+      if (this.agentRequests.has(id)) {
+        return { error: 'busy' }
+      }
+      this.agentRequests.add(id)
+      try {
+        const result = await this.bridge.handle({
+          type: 'announce',
+          device: pairedDevice(bound),
+          request: req,
+        })
+        return this.state.devices.includes(bound) &&
+          permissionFor(bound, req) === permission &&
+          dispatch === bound.dispatching
+          ? result
+          : changed()
+      } finally {
+        this.agentRequests.delete(id)
+      }
+    }
+    if (req.op === 'agents') {
+      if (!this.bridge || !bound.boundAt || !control) {
+        return { error: 'denied' }
+      }
+      if (this.agentRequests.has(id) || (req.action === 'start' && control.busy(id))) {
+        return { error: 'busy' }
+      }
+      this.agentRequests.add(id)
+      try {
+        const reply = await this.bridge.handle({
+          type: 'request',
+          device: pairedDevice(bound),
+          request: req,
+        })
+        if (!this.state.devices.includes(bound)) {
+          return changed()
+        }
+        if ('items' in reply) {
+          if (
+            reply.job &&
+            (['queued', 'starting', 'running', 'approval', 'stopping'].includes(reply.job.state) ||
+              reply.job.canQuery)
+          ) {
+            this.activeAgent.add(id)
+          } else {
+            this.activeAgent.delete(id)
+          }
+        }
+        return reply
+      } finally {
+        this.agentRequests.delete(id)
+      }
+    }
     const read = op === 'history' || op === 'snapshot'
     if (!read && !control) {
       return { error: 'denied' }
@@ -499,8 +794,28 @@ export class Link {
     try {
       let codex: Project[] = []
       let codexError: unknown
+      let unavailable = false
       try {
-        codex = await this.available()
+        const listing = await this.listCatalog()
+        if (!this.state.devices.includes(bound)) {
+          return changed()
+        }
+        this.reconcile(listing)
+        if (listing.owner !== scope.owner) {
+          throw new AccessLost()
+        }
+        if (!this.state.devices.includes(bound)) {
+          if (op !== 'snapshot') {
+            return changed()
+          }
+          bound = this.state.devices.find((d) => d.id === id)!
+        }
+        const ids = bound.read ?? scope.projects
+        codex = listing.projects.filter((p) => ids.includes(p.fingerprint))
+        unavailable = !!listing.unreadable?.some((f) => ids.includes(f))
+        if (listing.unreadable ? unavailable : codex.length !== ids.length) {
+          codexError = new AccessLost()
+        }
       } catch (e) {
         codexError = e
       }
@@ -511,7 +826,7 @@ export class Link {
           const list = await this.dsh.list()
           dshOwner = list.owner
           dshProjects = list.projects
-            .filter((p) => bound.dsh!.read.includes(p.fingerprint))
+            .filter((p) => bound!.dsh!.read.includes(p.fingerprint))
             .map((p) => ({ ...p, provider: 'dsh' as const }))
         } catch {
           // DeepSeek 退出登录或升级时，仍可使用已授权的 Codex 项目。
@@ -523,21 +838,24 @@ export class Link {
       const projects = [...codex, ...dshProjects]
       // 仅安装 DeepSeek 时，配对后尚无任何授权，手机只可同步空列表。
       const waiting =
-        !scope.projects.length &&
-        !bound.dsh?.read.length &&
+        (((!codexError || unavailable) && !bound.dsh?.read.length) ||
+          (!(bound.read ?? scope.projects).length && !bound.dsh?.read.length) ||
+          !!this.bridge) &&
         (op === 'snapshot' || op === 'activity')
       if (!projects.length && !waiting) {
         this.tasks?.revoke(id)
         throw codexError ?? new AccessLost()
       }
       const secret = createHmac('sha256', this.state.secret).update(id).digest('hex')
+      const execution = this.execution(bound)
       const ctx = {
         device: bound,
         owner: scope.owner,
         dshOwner,
         secret,
         projects,
-        current: () => this.state.devices.includes(bound),
+        current: () =>
+          this.state.devices.some((d) => d.id === id && this.execution(d) === execution),
       }
       if (
         req.op === 'activity' ||
@@ -549,11 +867,14 @@ export class Link {
         if (req.op !== 'stop') {
           await control!.refresh(ctx)
         }
-        if (!ctx.current()) {
+        if (!this.state.devices.includes(bound)) {
           return changed()
         }
+        if (req.op === 'submit' && (this.activeAgent.has(id) || this.agentRequests.has(id))) {
+          return { error: 'busy' }
+        }
         const result = await control!.command(ctx, req)
-        return ctx.current() ? result : changed()
+        return this.state.devices.includes(bound) ? result : changed()
       }
       const codexScope = { owner: scope.owner, projects: codex.map((p) => p.fingerprint) }
       const dshScope = { owner: dshOwner ?? '', projects: dshProjects.map((p) => p.fingerprint) }
@@ -563,7 +884,7 @@ export class Link {
           : { projects: [], threads: [], partial: false }
         let partial =
           data.partial ||
-          codex.length !== scope.projects.length ||
+          (!!codexError && !!(bound.read ?? scope.projects).length) ||
           dshProjects.length !== (bound.dsh?.read.length ?? 0)
         if (dshProjects.length && this.dsh) {
           try {
@@ -583,7 +904,13 @@ export class Link {
         if (!this.state.devices.includes(bound)) {
           return changed()
         }
-        return { ...data, control: control?.state(ctx), partial }
+        return {
+          ...data,
+          control: control?.state(ctx),
+          partial,
+          ...(control && this.bridge && bound.reading ? { groups: true } : {}),
+          ...(control && this.bridge && bound.posting ? { posting: true } : {}),
+        }
       }
       const { thread, project, cursor } = req
       if (!thread || !project) {

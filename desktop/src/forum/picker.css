@@ -1,0 +1,243 @@
+.forum-dialog {
+  width: min(510px, 90vw);
+  max-height: 85vh;
+  padding: 22px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  color: var(--ink);
+  box-shadow: 0 20px 64px #13272029;
+}
+.forum-dialog::backdrop {
+  background: #0d272237;
+}
+.forum-head,
+.forum-head strong,
+.forum-footer,
+.forum-member,
+.forum-member label,
+.forum-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.forum-head,
+.forum-footer {
+  justify-content: space-between;
+}
+.forum-head strong {
+  font-size: 17px;
+}
+.forum-dialog p,
+.forum-member small {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 10px 0;
+}
+.forum-member small {
+  display: block;
+  margin: 2px 0;
+}
+.forum-dialog p[role='alert'] {
+  color: #a13527;
+}
+.forum-list {
+  max-height: 43vh;
+  overflow: auto;
+}
+.forum-member {
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  gap: 5px;
+}
+.forum-member label {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.forum-member .bot-avatar {
+  position: relative;
+}
+.forum-member .bot-avatar > i {
+  position: absolute;
+  bottom: -2px;
+  right: -2px;
+  width: 11px;
+  height: 11px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: #99a5ae;
+}
+.forum-member .bot-avatar > i.available {
+  background: #16a376;
+}
+.forum-member button,
+.forum-head button {
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  padding: 6px;
+}
+.forum-member label span:last-child {
+  min-width: 0;
+}
+.forum-member input,
+.forum-option input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: #10785f;
+}
+.forum-dialog form label {
+  font-size: 14px;
+  margin-top: 16px;
+}
+.forum-dialog form label:not(.forum-option),
+.forum-dialog form input:not([type='checkbox']) {
+  display: block;
+  width: 100%;
+}
+.forum-dialog form input:not([type='checkbox']) {
+  margin-top: 6px;
+  padding: 10px;
+}
+.forum-footer {
+  margin-top: 20px;
+}
+.forum-footer button {
+  min-height: 35px;
+  padding: 6px 12px;
+  font-size: 14px;
+}
+.forum-quote {
+  font-size: 13px;
+  color: #286556;
+  padding-bottom: 5px;
+  overflow-wrap: anywhere;
+}
+.chosen-agent {
+  width: 21px;
+  height: 21px;
+  border-radius: 6px;
+  font-size: 14px;
+}
+.bar button.forum-selected {
+  background: #e2f2eb;
+  color: #146952;
+  max-width: 52%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.forum-time,
+.forum-live {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 7px;
+  line-height: 1.7;
+}
+.forum-live button,
+.forum-time summary {
+  cursor: pointer;
+}
+.forum-live button {
+  margin-left: 10px;
+  border: 0;
+  background: transparent;
+  color: #b64236;
+}
+.forum-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 8px;
+}
+.forum-actions button,
+.group-remind {
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: inherit;
+  font-size: 12px;
+  padding: 3px;
+}
+.forum-actions button:hover {
+  text-decoration: underline;
+}
+.group-remind {
+  max-width: 90px;
+}
+.interface-language {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 12px 0;
+  gap: 12px;
+}
+.interface-language select {
+  width: auto;
+  min-width: 136px;
+  border-radius: 7px;
+  padding: 6px;
+}
+html[lang='en'] .bar {
+  flex-wrap: wrap;
+}
+html[lang='en'] .am-stack {
+  overflow-wrap: anywhere;
+}
+.forum-message .meta span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.recipient-menu,
+.target-strip {
+  border: 1px solid #8883;
+  border-radius: 12px;
+  padding: 8px 12px;
+  margin: 6px 0;
+  font-size: 13px;
+  max-height: 190px;
+  overflow: auto;
+}
+.recipient-menu div,
+.target-strip,
+.target-strip button {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.recipient-menu div {
+  margin: 5px 0;
+  flex-wrap: wrap;
+}
+.recipient-menu b,
+.recipient-menu strong {
+  margin-right: auto;
+}
+.recipient-menu small {
+  display: block;
+  margin-top: 5px;
+}
+.recipient-menu button,
+.target-strip button {
+  font-size: 12px;
+  border-radius: 7px;
+  padding: 5px 8px;
+  white-space: nowrap;
+}
+.target-strip button[aria-pressed='true'] {
+  background: #2068cc;
+  color: white;
+}
+.follow-context details {
+  min-width: 0;
+  overflow: auto;
+  max-height: 140px;
+}
+.follow-context pre {
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

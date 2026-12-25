@@ -14,7 +14,7 @@ import { build } from 'esbuild'
 const bundle = await build({
   stdin: {
     contents:
-      "export * from './src/pwa/link';export * from './src/pwa/remote';export {reference} from './src/mobile/catalog'",
+      "export * from './src/pwa/link';export * from './src/pwa/remote';export {reference} from './src/mobile/catalog';export {phoneList,phoneDecision,adminMessageLimit} from './src/pwa/management'",
     resolveDir: process.cwd(),
   },
   write: false,
@@ -36,7 +36,7 @@ function fixture(run, dsh, dshOnly = false) {
   let state = {
     scope: dshOnly
       ? { owner: '', projects: [] }
-      : { owner: 'owner', projects: [run ? project : 'p', 'gone'] },
+      : { owner: 'owner', projects: [run ? project : 'p', '0'.repeat(64)] },
     devices: [],
     ...newKeys(),
   }
@@ -820,4 +820,304 @@ test('手机配对 · 仅安装 DeepSeek 时，首次绑定及撤权后保持空
   assert.deepEqual(snap.control.remote, [])
   assert.equal((await access(link, device(), [])).ok, true)
   assert.deepEqual((await call('snapshot')).projects, [])
+})
+
+test('手机写锁 · 仅允许为当前设备、会话和原文创建一次分支，重复报文不重复执行', async () => {
+  const runs = []
+  const { params, call, packet, catalog } = await ready(async (q) => {
+    runs.push(q)
+    if (!q.threadId) {
+      q.onThread('real-thread')
+    } else if (!q.forkTurnId) {
+      throw Object.assign(Error('thread real-thread already has an active writer'), {
+        code: 'thread_busy',
+      })
+    } else {
+      assert.equal(q.threadId, 'real-thread')
+      assert.equal(q.forkTurnId, 'private-last-turn')
+      q.onThread('private-fork')
+      await q.validate()
+      q.onTurn('fork-turn')
+    }
+  })
+  const original = catalog.executionTarget
+  catalog.executionTarget = async (...args) => ({
+    ...(await original(...args)),
+    completedTurn: 'private-last-turn',
+  })
+  await call('submit', params)
+  const { thread } = await poll(call, 'completed')
+  const locked = { ...params, thread, id: 'c'.repeat(32) }
+  await call('submit', locked)
+  const failure = await poll(call, 'failed')
+  assert.equal(failure.error, 'thread_busy')
+  assert.equal(failure.canFork, true)
+  assert.equal(runs[0].sharedOwner, undefined)
+  assert.equal(runs[1].sharedOwner, process.platform === 'darwin' ? 'owner' : undefined)
+  assert.ok(!JSON.stringify(failure).includes('real-thread'))
+  const fork = { ...locked, id: 'd'.repeat(32), forkFromJob: locked.id }
+  for (const altered of [
+    { thread: 'a'.repeat(64) },
+    { text: '换一条消息' },
+    { forkFromJob: 'e'.repeat(32) },
+  ]) {
+    assert.equal((await call('submit', { ...fork, ...altered })).error, 'fork_changed')
+  }
+  await assert.rejects(packet('submit', { ...fork, forkTurnId: 'arbitrary' })())
+  await assert.rejects(packet('submit', { ...fork, sharedOwner: 'owner' })())
+  const start = await call('submit', fork)
+  assert.equal(start.job.forkedFrom, thread)
+  const branch = await poll(call, 'completed')
+  assert.equal(runs[2].sharedOwner, undefined)
+  assert.equal(branch.forkFromJob, locked.id)
+  assert.ok(branch.thread && branch.thread !== thread)
+  assert.ok(!JSON.stringify(branch).includes('private-'))
+  assert.equal((await call('submit', fork)).job.thread, branch.thread)
+  assert.equal((await call('submit', { ...fork, id: 'e'.repeat(32) })).error, 'fork_changed')
+  assert.equal(runs.length, 3)
+})
+
+test('手机写锁 · 分支确认期间原会话已更新时停止，不能用新记录替换已选轮次', async () => {
+  let count = 0
+  const { params, call, catalog } = await ready(async (q) => {
+    count++
+    if (!q.threadId) {
+      q.onThread('real-thread')
+      return
+    }
+    throw Object.assign(Error(), { code: 'thread_busy' })
+  })
+  const original = catalog.executionTarget
+  let completedTurn = 'original'
+  catalog.executionTarget = async (...args) => ({ ...(await original(...args)), completedTurn })
+  await call('submit', params)
+  const { thread } = await poll(call, 'completed')
+  const request = { ...params, thread, id: 'd'.repeat(32) }
+  await call('submit', request)
+  assert.equal((await poll(call, 'failed')).canFork, true)
+  completedTurn = 'later'
+  await call('submit', { ...request, id: 'e'.repeat(32), forkFromJob: request.id })
+  assert.equal((await poll(call, 'failed')).error, 'fork_changed')
+  assert.equal(count, 2)
+})
+
+test(
+  '手机共享 · 授权执行后续聊默认尝试复用，发出后未确认归属时停止提示核对',
+  { skip: process.platform !== 'darwin' },
+  async () => {
+    let runs = 0
+    const { call, params } = await ready(async (q) => {
+      runs++
+      assert.equal(q.sharedOwner, runs > 1 ? 'owner' : undefined)
+      q.onThread('real-thread')
+      if (runs === 3) {
+        q.onSharedSubmit()
+        await new Promise((resolve) => q.signal.addEventListener('abort', resolve, { once: true }))
+      }
+    })
+    await call('submit', params)
+    const { thread } = await poll(call, 'completed')
+    await call('submit', { ...params, thread, id: 'c'.repeat(32) })
+    await poll(call, 'completed')
+    const { epoch } = await call('activity')
+    assert.equal(epoch, params.epoch)
+    const job = { ...params, thread, id: 'd'.repeat(32), epoch }
+    await call('submit', job)
+    await poll(call, 'running')
+    const stopped = await call('stop', { id: job.id })
+    assert.equal(stopped.job.error, 'delivery_unknown')
+    assert.equal(stopped.job.state, 'failed')
+    assert.equal((await call('submit', job)).job.error, 'delivery_unknown')
+    assert.equal(runs, 3)
+  }
+)
+
+test('只读范围 · 指定手机新增只读项目，过期或解绑的确认无效',async()=>{
+ const {link,bind,catalog,call}=fixture(async()=>assert.fail())
+ const extra='9'.repeat(64)
+ catalog.list=async()=>({owner:'owner',unreadable:[],projects:[project,extra].map((fingerprint,i)=>({fingerprint,name:'同名',id:'d'+i,roots:['/test'+i]}))})
+ await bind()
+ const {devices:[d],shareToken}=await link.management()
+ const before=await call('snapshot')
+ assert.deepEqual(before.projects,[project])
+ assert.equal(before.partial,false)
+ const share={action:'share',token:shareToken,id:d.id,boundAt:d.boundAt,pairing:d.pairing,previous:[project],read:[project,extra],remote:[]}
+ assert.ok((await link.review(share)).ok)
+ assert.deepEqual((await call('snapshot')).projects,[project,extra])
+ assert.deepEqual((await link.management()).devices[0].remote,[])
+ assert.equal((await link.review(share)).ok,false)
+ const next={...share,token:(await link.management()).shareToken,read:[project],previous:[project,extra]}
+ assert.ok((await link.review(next)).ok)
+ assert.deepEqual((await call('snapshot')).projects,[project])
+ const list=catalog.list
+ catalog.list=async()=>({owner:'owner',projects:[],unreadable:[project]})
+ assert.equal((await call('snapshot')).partial,true)
+ assert.deepEqual((await link.management()).devices[0].read,[project])
+ catalog.list=async()=>({owner:'owner',projects:[],unreadable:[]})
+ await call('snapshot')
+ catalog.list=list
+ assert.deepEqual((await call('snapshot')).projects,[])
+ assert.deepEqual((await link.management()).devices[0].read,[])
+ const token=(await link.management()).shareToken
+ await call('unlink')
+ assert.equal((await link.review({...share,token,previous:[project]})).ok,false)
+})
+
+test('只读确认发现移除或切换账号后，旧令牌不可复用，重新加入不恢复执行授权', async () => {
+  for (const event of ['switch','remove','interrupted']) {
+    const removed = event === 'remove'
+    const { link, bind, catalog } = fixture(async () => assert.fail())
+    const extra = '9'.repeat(64)
+    const projects = [project, extra].map((fingerprint, i) => ({
+      fingerprint,
+      id: String(i),
+      roots: ['/test' + i],
+      name: '项目' + i,
+    }))
+    const full = { owner: 'owner', projects, unreadable: [] }
+    catalog.list = async () => full
+    await bind()
+    assert.ok((await grant(link, (await link.management()).devices[0])).ok)
+    const {
+      devices: [d],
+      shareToken,
+    } = await link.management()
+    const request = {
+      action: 'share',
+      token: shareToken,
+      id: d.id,
+      boundAt: d.boundAt,
+      pairing: d.pairing,
+      previous: [project],
+      read: [project, extra],
+      remote: [project],
+    }
+    if (event === 'interrupted') {
+      const pending = Promise.withResolvers()
+      catalog.list = () => pending.promise
+      const sharing = link.review(request)
+      catalog.list = async () => full
+      assert.equal((await link.management(true)).shareToken, shareToken)
+      pending.reject(Error('切换账号'))
+      await assert.rejects(sharing)
+    } else {
+      catalog.list = async () =>
+        removed ? { ...full, projects: projects.slice(1) } : { ...full, owner: 'other' }
+      assert.equal((await link.review(request)).ok, false)
+    }
+    catalog.list = async () => full
+    assert.equal((await link.review(request)).ok, false)
+    const updated = await link.management()
+    assert.notEqual(updated.shareToken, shareToken)
+    if (removed) {
+      assert.deepEqual(updated.devices[0].read, [])
+      assert.deepEqual(updated.devices[0].remote, [])
+    }
+  }
+})
+
+test('仅新增只读共享时，审批和在途任务仍可继续，旧只读列表支持缩减', async () => {
+  const { call, bind, catalog, link } = fixture(async (input) => {
+    input.onThread('real-thread')
+    input.onTurn('real-turn')
+    const approved = await input.approve({ kind: 'command', title: '检查', detail: 'pwd' })
+    input.onText(approved ? '继续' : '取消')
+  })
+  const extra = '8'.repeat(64)
+  const list = await catalog.list()
+  catalog.list = async () => ({
+    owner: list.owner,
+    unreadable: [],
+    projects: [list.projects[0], { ...list.projects[0], id: 'new', fingerprint: extra }],
+  })
+  await bind()
+  assert.ok((await grant(link, (await link.management()).devices[0])).ok)
+  const state = await link.management()
+  const { remote, epoch } = await call('activity')
+  await call('submit', { epoch, id, project: remote[0], text: '测试任务' })
+  const job = await poll(call, 'approval')
+  const [d] = state.devices
+  const change = {
+    action: 'share',
+    id: d.id,
+    boundAt: d.boundAt,
+    pairing: d.pairing,
+    token: state.shareToken,
+    previous: [project],
+    read: [project, extra],
+    remote: [project],
+  }
+  assert.ok((await link.review(change)).ok)
+  assert.equal((await call('activity')).job.approval.id, job.approval.id)
+  await call('answer', { id, approval: job.approval.id, accept: true })
+  assert.equal((await poll(call, 'completed')).output, '继续')
+  const old = Array.from({ length: 3500 }, (_, i) => i.toString(16).padStart(64, '0'))
+  assert.ok(
+    mod.exports.phoneList.safeParse({ ...state, defaultRead: old, devices: [{ ...d, read: old }] })
+      .success
+  )
+  const reduced = mod.exports.phoneDecision.parse({ ...change, previous: old, read: old.slice(0,1024) })
+  assert.ok(Buffer.byteLength(JSON.stringify(['review', reduced]) + '\n') <= mod.exports.adminMessageLimit)
+  assert.equal(mod.exports.phoneDecision.safeParse({ ...change, read: old }).success, false)
+})
+
+test('原会话排队仅适用于授权的工作区、原任务及原文，等待期间可撤回，空闲后仅发送一次', async () => {
+  let busy = true,
+    received = 0,
+    checks = 0
+  const { link, call, params } = await ready(async (q) => {
+    if (!q.threadId) {
+      q.onThread('real-thread')
+      return
+    }
+    if (busy) {
+      throw Object.assign(Error(), { code: 'thread_busy' })
+    }
+    if (++checks === 1) {
+      throw Object.assign(Error(), { code: 'thread_active' })
+    }
+    received++
+    assert.equal(q.threadId, 'real-thread')
+    assert.equal(q.forkTurnId, undefined)
+    q.onThread('real-thread')
+    q.onTurn('accepted')
+  })
+  const device = (await link.management()).devices[0]
+  assert.equal((await call('activity')).queue, undefined)
+  const update = {
+    action: 'remote',
+    id: device.id,
+    boundAt: device.boundAt,
+    previous: [project],
+    remote: [project],
+    previousQueue: [],
+    queue: [project],
+  }
+  assert.equal((await link.review({ ...update, queue: [thread] })).ok, false)
+  assert.ok((await link.review(update)).ok)
+  assert.equal((await link.review(update)).ok, false)
+  const { epoch, queue } = await call('activity')
+  assert.deepEqual(queue, [params.project])
+  await call('submit', { ...params, epoch })
+  const { thread: original } = await poll(call, 'completed')
+  const submit = { ...params, epoch, thread: original, id: 'c'.repeat(32) }
+  await call('submit', submit)
+  await poll(call, 'failed')
+  const pending = { ...submit, id: 'd'.repeat(32), queueFromJob: submit.id }
+  assert.equal((await call('submit', { ...pending, text: '不同的内容' })).error, 'denied')
+  assert.equal((await call('submit', pending)).job.queue, 'waiting')
+  assert.equal((await call('stop', { id: pending.id, withdraw: true })).job.queue, 'withdrawn')
+  const retry = { ...submit, id: 'e'.repeat(32) }
+  await call('submit', retry)
+  await poll(call, 'failed')
+  const final = { ...pending, id: 'f'.repeat(32), queueFromJob: retry.id }
+  assert.equal((await call('submit', final)).job.queue, 'waiting')
+  busy = false
+  await new Promise((resolve) => setTimeout(resolve, 5300))
+  assert.equal((await call('activity')).job.queue, 'waiting')
+  await new Promise((resolve) => setTimeout(resolve, 5100))
+  assert.equal((await poll(call, 'completed')).queue, 'accepted')
+  assert.equal((await call('submit', final)).job.state, 'completed')
+  assert.equal((await call('stop', { id: final.id, withdraw: true })).error, 'expired')
+  assert.equal(received, 1)
 })

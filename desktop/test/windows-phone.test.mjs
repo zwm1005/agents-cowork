@@ -27,7 +27,7 @@ const bundle = await build({
         })
         build.onLoad({ filter: /.*/, namespace: 'test' }, () => ({
           contents:
-            "export async function windowsServer(){return ''} export async function windowsDsh(){}",
+            "export async function windowsServer(){return ''} export async function windowsDsh(getNetwork){return { getNetwork }}",
         }))
       },
     },
@@ -137,17 +137,20 @@ test('Windows 手机服务 · 将系统代理解析传给任务，端口变更�
   const env = { SystemRoot: 'C:\\Windows', USERPROFILE: 'C:\\Users\\demo', SECRET: 'hidden' }
   let route = 'PROXY 127.0.0.1:7897'
   const proxy = new CodexProxy(dir, dir, async () => route, env)
-  let spawnEnv
+  let spawnEnv, dshNetwork
+  let dshPort = 7898
   const phone = new WindowsPhone(
     dir,
     () => dir,
     {},
-    async (_binary, home, _dsh, _load, _save, check, getNetwork) => {
+    async (_binary, home, dsh, _load, _save, check, getNetwork) => {
       assert.equal(check, false)
+      dshNetwork = dsh.getNetwork
       spawnEnv = async () => ({ ...windowsEnvironment(env, home, 'temp'), ...(await getNetwork()) })
       return { close() {} }
     },
-    proxy.network
+    proxy.network,
+    async () => ({ HTTPS_PROXY: 'http://localhost:' + dshPort })
   )
   t.after(() => {
     phone.close()
@@ -156,9 +159,12 @@ test('Windows 手机服务 · 将系统代理解析传给任务，端口变更�
   assert.equal(await phone.start(true), true)
   const first = await spawnEnv()
   assert.equal(first.HTTPS_PROXY, 'http://127.0.0.1:7897')
+  assert.equal((await dshNetwork()).HTTPS_PROXY, 'http://localhost:7898')
   assert.equal(first.SECRET, undefined)
   route = 'PROXY localhost:8888; DIRECT'
   assert.equal((await spawnEnv()).HTTPS_PROXY, 'http://localhost:8888')
   route = 'DIRECT'
+  dshPort = 9999
   assert.equal((await spawnEnv()).HTTPS_PROXY, undefined)
+  assert.equal((await dshNetwork()).HTTPS_PROXY, 'http://localhost:9999')
 })

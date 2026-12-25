@@ -66,26 +66,7 @@
   border: 0;
   font-size: 13px;
 }
-.chat-avatar {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 8px;
-  font-size: 15px;
-  font-weight: 580;
-  background: var(--tint);
-  color: #484848;
-}
-.group-avatar {
-  width: 38px;
-  height: 38px;
-  background: var(--border);
-}
-.chat-avatar.self,
-.current .group-avatar,
-.group-summary .group-avatar {
+.chat-avatar.self {
   color: white;
   background: var(--accent);
 }
@@ -120,8 +101,11 @@ article:focus-within .message-copy {
   font-size: 13px;
   margin-top: 5px;
 }
+.window {
+  --panel-width: clamp(268px, 24vw, 310px);
+}
 .group-panel {
-  width: clamp(268px, 24vw, 310px);
+  width: var(--panel-width);
   flex: none;
   display: flex;
   flex-direction: column;
@@ -318,6 +302,10 @@ article:focus-within .message-copy {
   color: var(--ink);
 }
 @media (max-width: 1050px) {
+  .window:has(> .group-panel) .arrival-anchor {
+    margin-right: var(--panel-width);
+    z-index: 3;
+  }
   .group-panel {
     position: absolute;
     right: 0;
@@ -339,4 +327,24 @@ article:focus-within .message-copy {
     background: #17171719;
     cursor: default;
   }
+}
+
+.group-limit {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  font-size: 14px;
+}
+.group-limit select {
+  width: 100%;
+  padding: 7px;
+  border: 1px solid var(--line, #d5dfdc);
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+}
+.group-limit small {
+  white-space: normal;
+  line-height: 1.5;
+  color: var(--muted, #657571);
 }

@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { configSchema, defaults, officialNetwork, usesTeamRelay, type Network } from './protocol'
+import { configSchema, defaults, officialNetwork, type Network } from './protocol'
 
 type Storage = {
   isEncryptionAvailable(): boolean
@@ -52,9 +52,8 @@ export function restoreNetwork(
     disk.username = ''
   }
   // 保留用户指定的服务器和仅中继限制。自定义地址缺少凭据时不能改走直连。
-  const warning =
-    missing && !usesTeamRelay(net)
-      ? '自定义中继凭据暂不可用。请重启后允许读取，或在连接配置里重新填写账号和密码。'
-      : undefined
+  const warning = missing
+    ? '自定义中继凭据暂不可用。请重启后允许读取，或在连接配置里重新填写账号和密码。'
+    : undefined
   return { net, disk, encrypted, warning }
 }

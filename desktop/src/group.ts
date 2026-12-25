@@ -11,7 +11,8 @@ import {
   welcome,
   type Rendezvous,
 } from './durable'
-import type { SavedRoom } from './protocol'
+import { groupAccess, type SavedRoom, type GroupMode, type GroupKind } from './protocol'
+import { setGroupMode, directoryAdvances } from './membership'
 import { DispatchSession, sentState, type Query, type Reply, type Outgoing } from './dispatch'
 import {
   cleanID,
@@ -20,6 +21,7 @@ import {
   taskID,
   nickname,
   groupTitle,
+  roomTitle,
   namesFor,
   type Member,
   type Presence,
@@ -51,6 +53,72 @@ const digest = async (text: string) =>
     new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))),
     (n) => n.toString(16).padStart(2, '0')
   ).join('')
+async function invitationTopic(pin: string, owner: boolean) {
+  const room = await digest('group.v2|' + pin)
+  return 'tandem/v1/' + room.substring(0, 40) + (owner ? '/host' : '/join')
+}
+
+// 官方和自建信令共用 32 位十六进制邀请消息。预检将 UUID 的版本段置零，
+// 普通申请仍使用 v4。旧客户端也能按原来的方式回传这次请求的标识。
+const checkVersion = '0000'
+
+export function checkInvitation(
+  net: Network,
+  pin: string,
+  onVerified: () => void,
+  onError: (reason: string, needsLogin?: boolean) => void
+) {
+  const parts = crypto.randomUUID().split('-')
+  parts[2] = checkVersion
+  const request = parts.join('')
+  let socket: SignalChannel | undefined
+  let done = false
+  let timer = window.setTimeout(() => fail('无法连接信令服务，请检查网络'), 15000)
+
+  function dispose() {
+    done = true
+    window.clearTimeout(timer)
+    socket?.stop()
+  }
+  function fail(reason: string, needsLogin = false) {
+    if (!done) {
+      dispose()
+      onError(reason, needsLogin)
+    }
+  }
+  async function start() {
+    const topic = await invitationTopic(normalize(pin), false)
+    if (done) {
+      return
+    }
+    const send = new SignalChannel(
+      net,
+      { kind: 'invite', topic },
+      {
+        unavailable: fail,
+        ready() {
+          window.clearTimeout(timer)
+          timer = window.setTimeout(
+            () => fail('未收到群主回应，请检查群码是否有效、群主是否在线。'),
+            8000
+          )
+          void send.publish(request).catch(() => fail('无法发送验证请求，请重试'))
+        },
+        message(id) {
+          if (!done && id === request) {
+            dispose()
+            onVerified()
+          }
+        },
+      }
+    )
+    socket = send
+    await send.start()
+  }
+  void start().catch(() => fail('无法验证群码，请稍后重试'))
+  return dispose
+}
+
 // 保留旧版默认邀请通道。实际群标识由通过校验的欢迎包提供，绝不用于选择本机路径。
 const inviteProject = 'orders-demo'
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
@@ -109,6 +177,21 @@ export class Group {
     const task = this.serial.then(fn)
     this.serial = task.catch(() => {})
     return task
+  }
+  changeMode(mode: GroupMode) {
+    return this.queueChange(async () => {
+      if (this.stopped || !this.record || !this.owner) {
+        throw Error('请群主在当前群调整权限')
+      }
+      if (groupAccess(this.record.directory)?.mode === mode) {
+        return
+      }
+      const next = await setGroupMode(this.record, mode)
+      await this.persist(next, false)
+      this.record = next
+      this.discovery?.publish()
+      this.refresh()
+    })
   }
   private shareProfile(device: string) {
     const room = this.record
@@ -223,30 +306,64 @@ export class Group {
   label(id: string) {
     return this.members.get(id)?.name ?? id
   }
+  forumPeers() {
+    return [...this.peers]
+      .filter(([device, p]) => p.line.supportsForum && this.members.get(device)?.online)
+      .map(([device]) => device)
+  }
+  publish(device: string, data: import('./forum/wire').ForumPacket) {
+    const line = this.peers.get(device)?.line
+    if (line?.supportsForum && this.members.get(device)?.online) {
+      try {
+        if ((data.kind === 'phase' || data.kind === 'stop') && !line.supportsPublicState) {
+          return
+        }
+        if (data.kind === 'directory' && !line.supportsPortrait) {
+          data = {
+            kind: 'directory',
+            agents: data.agents
+              .filter((a) => !a.engine || a.engine === 'Codex')
+              .map(({ ref, name, about }) => ({ ref, name, about })),
+          }
+        }
+        line.send({ type: 'group', project: this.project, event: { kind: 'forum', data } })
+      } catch {
+        // 通道拥塞时保持私信可用，未确认的公开消息稍后重传。
+      }
+    }
+  }
   channel(id: string) {
     return this.peers.get(id)?.epoch
   }
+  get displayTitle() {
+    return this.record ? roomTitle(this.record) : this.title || '群聊'
+  }
   async diagnostics() {
-    const discovery = this.discovery
-    const signal = discovery?.connected
-      ? '已连接'
-      : discovery?.lastOnline
-        ? '上次在线 ' + new Date(discovery.lastOnline).toLocaleString('zh-CN')
-        : '未连接'
     const routes = await Promise.all(
       this.roster()
         .filter((m) => !m.me)
         .map(async (m) => {
           const peer = this.peers.get(m.device)
-          return (
-            '@' +
-            m.name +
-            ' · ' +
-            (peer ? await peer.line.route(true) : m.online ? '信令在线，数据通道未连通' : '离线')
-          )
+          if (peer?.line.healthy) {
+            const route = await peer.line.routeInfo()
+            if (this.peers.get(m.device) === peer && peer.line.healthy) {
+              return { name: m.name, ...route }
+            }
+          }
+          const online = this.peers.has(m.device) || !!this.discovery?.online(m.device)
+          return {
+            name: m.name,
+            kind: online ? ('pending' as const) : ('offline' as const),
+            reason: online && !peer ? this.connections.get(m.device) : undefined,
+          }
         })
     )
-    return ['群信令 · ' + signal, ...routes]
+    return {
+      connected: !!this.discovery?.connected,
+      lastOnline: this.discovery?.lastOnline,
+      needsLogin: this.signalLogin,
+      routes,
+    }
   }
   target(raw: string, includeOffline = false) {
     const name = raw.replace(/^@/, '')
@@ -284,7 +401,7 @@ export class Group {
     }
     this.refresh()
   }
-  async start(pin?: string, saved?: SavedRoom) {
+  async start(pin?: string, saved?: SavedRoom, kind: GroupKind = 'team') {
     this.timer = window.setInterval(() => void this.pulse(), 5000)
     this.notice = saved ? '正在恢复常驻群…' : '正在准备群身份…'
     this.refresh()
@@ -292,7 +409,7 @@ export class Group {
     if (saved) {
       await this.activate(saved)
     } else if (this.owner) {
-      const created = await createRoom(this.project, this.self, this.name)
+      const created = await createRoom(this.project, this.self, this.name, kind)
       await this.activate({ ...created, title: this.title })
     } else {
       this.pendingKey = await keys()
@@ -313,6 +430,9 @@ export class Group {
       saved.directory.entries.find((m) => m.device === this.self)?.name !== this.name
     ) {
       throw Error('群身份不匹配')
+    }
+    if (this.owner && !groupAccess(saved.directory)) {
+      saved = await setGroupMode(saved, 'off')
     }
     await this.persist(saved, true)
     if (this.stopped) {
@@ -343,7 +463,7 @@ export class Group {
     }
   }
   recover(onlyPending = false) {
-    if (!this.record || this.stopped) {
+    if (!this.record || this.stopped || groupAccess(this.record.directory)?.kind === 'personal') {
       return
     }
     clearTimeout(this.recovery)
@@ -378,12 +498,18 @@ export class Group {
     )
   }
   private async discover() {
+    if (this.record && groupAccess(this.record.directory)?.kind === 'personal') {
+      return
+    }
     this.discovery = new Discovery(
       () => this.record!,
       this.net,
       (directory) =>
         this.queueChange(async () => {
           if (this.stopped) {
+            return
+          }
+          if (!directoryAdvances(this.record!.directory, directory)) {
             return
           }
           const upgraded = { ...this.record!, directory }
@@ -408,6 +534,9 @@ export class Group {
     await this.discovery.start()
   }
   async invite(pin?: string) {
+    if (this.record && groupAccess(this.record.directory)?.kind === 'personal') {
+      throw Error('个人群不支持邀请')
+    }
     const code = this.owner ? makeCode() : normalize(pin ?? '')
     this.lobby?.stop()
     clearTimeout(this.expiry)
@@ -418,12 +547,11 @@ export class Group {
       this.notice = '正在连接群主…'
     }
     this.refresh()
-    const root = 'tandem/v1/' + (await digest('group.v2|' + code)).slice(0, 40)
+    const topic = await invitationTopic(code, this.owner)
     if (this.stopped) {
       return
     }
     const nonce = cleanID()
-    const topic = root + (this.owner ? '/host' : '/join')
     const seen = new Set<string>()
     const valid = () => !this.stopped && this.lobby === client
     const stop = (reason: string, needsLogin = false) => {
@@ -478,6 +606,13 @@ export class Group {
             return
           }
           seen.add(id)
+          // 填昵称前只确认邀请仍开放。正式申请单独取票，不复用预检结果。
+          if (this.owner && id.startsWith(checkVersion, 12)) {
+            if (this.code && Date.now() < (this.until ?? 0)) {
+              publish(id)
+            }
+            return
+          }
           const secret = (await digest('join.v2|' + code + '|' + id)).slice(0, 32)
           if (!valid()) {
             return
@@ -696,7 +831,9 @@ export class Group {
       return
     }
     const e = m.event
-    if (e.kind === 'profile' && line.supportsProfile) {
+    if (e.kind === 'forum' && line.supportsForum && this.members.get(from)?.online) {
+      this.receive(m, from)
+    } else if (e.kind === 'profile' && line.supportsProfile) {
       void this.changeProfile(from, e.name, e.title).catch(() => {
         this.notice = '群资料更新未保存，请检查本机存储'
         this.refresh()
@@ -869,7 +1006,7 @@ export class Group {
       if (!member || (q.op === 'assign' && member.device !== q.device)) {
         return {
           error:
-            '请用 tandem_members 核对在线成员，并用相同的 @昵称 获取派单凭据和派单。无法投递时不会群发。',
+            '请用 cowork_members 核对在线成员，并用相同的 @昵称 获取派单凭据和派单。无法投递时不会群发。',
         }
       }
       device = member.device

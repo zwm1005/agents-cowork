@@ -1,6 +1,7 @@
 import { execFile, type ChildProcess } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { NetworkProvider, ProxyResolver } from '../codex-network'
+import type { ProxyAgent } from '../proxy-address'
 
 const execute = promisify(execFile)
 // 独立的 LaunchAgent 没有 Electron 会话。让 CFNetwork 处理系统例外列表，
@@ -35,12 +36,17 @@ export const macSystemProxy: ProxyResolver = async (url) => {
 }
 
 // 仅通过托管子进程的私有 IPC 往返，不接收手机指定的 URL 或代理。
-export function serveDesktopNetwork(child: ChildProcess, getNetwork: NetworkProvider) {
-  child.on('message', async (message: { networkId?: number }) => {
+export function serveDesktopNetwork(
+  child: ChildProcess,
+  providers: Record<ProxyAgent, NetworkProvider>
+) {
+  child.on('message', async (message: { networkId?: number; agent?: unknown }) => {
     if (!Number.isSafeInteger(message?.networkId)) {
       return
     }
-    const network = await getNetwork().catch(() => null)
+    const agent = message.agent
+    const network =
+      agent === 'codex' || agent === 'dsh' ? await providers[agent]().catch(() => null) : null
     if (child.connected) {
       child.send({ networkId: message.networkId, network }, () => {})
     }
@@ -49,8 +55,8 @@ export function serveDesktopNetwork(child: ChildProcess, getNetwork: NetworkProv
 
 let serial = 0
 // 桌面托管时由主进程按当前模型的系统路由（含 PAC）和用户选择计算。
-export const desktopNetwork: NetworkProvider = () =>
-  new Promise((resolve, reject) => {
+export const desktopNetwork = (agent: ProxyAgent = 'codex') =>
+  new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
     const networkId = ++serial
     const timer = setTimeout(() => finish(), 10000)
     function finish(network?: NodeJS.ProcessEnv) {
@@ -72,7 +78,7 @@ export const desktopNetwork: NetworkProvider = () =>
       return
     }
     process.on('message', receive)
-    process.send({ networkId }, (error: Error | null) => {
+    process.send({ networkId, agent }, (error: Error | null) => {
       if (error) {
         finish()
       }

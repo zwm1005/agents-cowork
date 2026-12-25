@@ -20,7 +20,9 @@ const out = await build({
 })
 const {
   codexNetwork,
+  automaticProgramProxy,
   CodexProxy,
+  DshProxy,
   proxyAddress,
   proxyChoice,
   withoutProxy,
@@ -194,6 +196,57 @@ test('本机代理 · 持久化关闭和手动覆盖不会被用户 .env 或遗�
   assert.equal((await proxy.network()).ALL_PROXY, 'http://user:password@local:9123')
 })
 
+test('Agent 网络代理 · 旧版设置只用于 Codex，DeepSeek 默认直连且独立检测和保存', async (t) => {
+  const dir = directory(t)
+  const codexHome = directory(t)
+  const dshHome = directory(t)
+  const calls = []
+  const system = async (url) => {
+    calls.push(url)
+    return 'PROXY localhost:8080'
+  }
+  const codex = new CodexProxy(dir, codexHome, system, {})
+  const dsh = new DshProxy(dir, dshHome, system, {})
+  writeFileSync(join(dir, 'codex-proxy.json'), JSON.stringify({ mode: 'manual', address: '7878' }))
+  writeFileSync(join(codexHome, '.env'), 'HTTPS_PROXY=http://codex:private@one.invalid:8888\n')
+  assert.equal((await codex.network()).HTTPS_PROXY, 'http://127.0.0.1:7878')
+  assert.equal((await dsh.network()).NO_PROXY, '*')
+  assert.deepEqual(calls, [])
+  assert.deepEqual(await dsh.inspect(), {
+    enabled: false,
+    source: 'system',
+    address: 'http://localhost:8080',
+  })
+  assert.deepEqual(calls, ['https://api.deepseek.com/anthropic/v1/messages'])
+  writeFileSync(dsh.file, JSON.stringify({ mode: 'auto' }))
+  writeFileSync(join(dshHome, 'config.toml'), 'malformed = ')
+  writeFileSync(
+    join(dshHome, '.env'),
+    'DEEPSEEK_BASE_URL=https://secret:key@model.invalid/v1?token=secret\n'
+  )
+  assert.equal((await dsh.network()).HTTPS_PROXY, 'http://localhost:8080')
+  assert.equal(calls.at(-1), 'https://model.invalid/v1')
+  writeFileSync(
+    join(dshHome, '.env'),
+    'HTTPS_PROXY=http://dsh:secret@two.invalid:9001\nPRIVATE=ignored\n'
+  )
+  assert.deepEqual(await dsh.inspect(), {
+    enabled: true,
+    source: 'dsh',
+    address: 'http://two.invalid:9001',
+  })
+  assert.deepEqual(await dsh.network(), {
+    HTTPS_PROXY: 'http://dsh:secret@two.invalid:9001',
+    NO_PROXY: 'localhost,127.0.0.1,::1',
+  })
+  writeFileSync(codex.file, JSON.stringify({ mode: 'off' }))
+  assert.equal((await codex.network()).HTTPS_PROXY, '')
+  assert.equal((await dsh.network()).HTTPS_PROXY, 'http://dsh:secret@two.invalid:9001')
+  writeFileSync(dsh.file, JSON.stringify({ mode: 'off' }))
+  assert.equal((await dsh.network()).https_proxy, '')
+  assert.throws(() => proxyChoice({ mode: 'manual', address: 'socks4://proxy:1080' }, 'dsh'))
+})
+
 test('本机代理 · 手动地址只允许主机加端口，拒绝账号、路径、越界端口和换行注入', () => {
   assert.equal(proxyAddress(' 7897 '), 'http://127.0.0.1:7897')
   assert.equal(proxyAddress('HTTPS://localhost:443/'), 'https://localhost:443')
@@ -237,7 +290,10 @@ test(
       entry,
       `
     import { desktopNetwork } from './network.mjs'
-    const replies = await Promise.all([desktopNetwork(), desktopNetwork(), desktopNetwork().catch(() => 'failed')])
+    const replies = await Promise.all([
+      desktopNetwork('codex'), desktopNetwork('codex'), desktopNetwork('codex').catch(() => 'failed'),
+      desktopNetwork('dsh'), desktopNetwork('other').catch(() => 'rejected')
+    ])
     process.send({ replies })
     process.disconnect()
   `
@@ -260,7 +316,8 @@ test(
       },
       {}
     )
-    serveDesktopNetwork(client, proxy.network)
+    const dsh = new DshProxy(home, home, async () => 'PROXY localhost:9999', {})
+    serveDesktopNetwork(client, { codex: proxy.network, dsh: dsh.network })
     let result
     client.on('message', (message) => {
       if (message.replies) {
@@ -272,5 +329,36 @@ test(
     assert.equal(result[0].HTTPS_PROXY, 'http://localhost:8101')
     assert.equal(result[1].HTTPS_PROXY, 'http://localhost:8102')
     assert.equal(result[2], 'failed')
+    assert.equal(result[3].NO_PROXY, '*')
+    assert.equal(result[3].HTTPS_PROXY, '')
+    assert.equal(result[4], 'rejected')
   }
 )
+
+test('独立程序自动检测只使用环境或目标站的系统代理，拒绝认证信息和不支持的协议', async () => {
+  const seen = []
+  const resolve = async (target) => {
+    seen.push(target)
+    return 'PROXY localhost:8123; DIRECT'
+  }
+  assert.deepEqual(
+    await automaticProgramProxy({ https_proxy: '7897', ANTHROPIC_API_KEY: 'hidden' }, resolve),
+    { HTTPS_PROXY: 'http://127.0.0.1:7897' }
+  )
+  assert.deepEqual(await automaticProgramProxy({ NO_PROXY: '*' }, resolve), { NO_PROXY: '*' })
+  assert.deepEqual(await automaticProgramProxy({}, resolve, 'http://localhost:3456/path'), {
+    NO_PROXY: '*',
+  })
+  assert.deepEqual(
+    await automaticProgramProxy(
+      {},
+      resolve,
+      'https://user:secret@model.invalid:8443/api?token=example#id'
+    ),
+    { HTTPS_PROXY: 'http://localhost:8123' }
+  )
+  assert.deepEqual(seen, ['https://model.invalid:8443/'])
+  await assert.rejects(automaticProgramProxy({ HTTP_PROXY: 'http://user:secret@host:80' }, resolve))
+  await assert.rejects(automaticProgramProxy({}, async () => 'SOCKS5 localhost:9090; DIRECT'))
+  await assert.rejects(automaticProgramProxy({}, async () => 'INVALID; DIRECT'))
+})

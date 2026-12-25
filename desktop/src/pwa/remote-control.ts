@@ -6,6 +6,10 @@ const failures: Record<string, string> = {
   scope: '工作区的访问权限已变更。请在电脑上核对授权。',
   denied: '此设备没有该工作区的执行权限。请在电脑的「手机配对」中核对授权。',
   busy: '电脑正在处理其他请求，请稍后重试。',
+  thread_busy: '消息未发送。另一端的 Codex 正占用这条会话，解除占用后可重试。',
+  thread_active: '消息未发送。这条会话有任务正在执行，请等本轮结束后重试。',
+  delivery_unknown: '无法确认消息是否已送达。请先查看最新会话和执行结果，不要直接重发。',
+  fork_changed: '原会话的进度已变化或暂不支持分支，请刷新原会话后核对。',
   conflict: '会话或授权已变化，请刷新后核对最新状态。',
   expired: '审批已过期，请查看最新任务进度。',
   steer_closed: '当前任务已结束或需要审批，引导未发送。请核对任务状态。',
@@ -18,7 +22,22 @@ const failures: Record<string, string> = {
   failed: '任务未完成，请在电脑上查看详情。',
   invalid: '无法验证请求，请核对时间并刷新页面。',
 }
-export function remoteError(code?: string, provider?: RemoteJob['provider']) {
+export function remoteError(
+  code?: string,
+  provider?: RemoteJob['provider'],
+  busyReason?: RemoteJob['busyReason']
+) {
+  if (provider !== 'dsh' && code === 'thread_busy') {
+    if (busyReason === 'no_connection') {
+      return '消息未发送。原会话被占用，未找到可接入的 Codex 共享连接。请在电脑端释放会话后重试。'
+    }
+    if (busyReason === 'not_loaded') {
+      return '消息未发送。共享服务没有打开这条会话。请在占用它的电脑端释放会话后重试。'
+    }
+    if (busyReason === 'unsupported') {
+      return '消息未发送。当前平台无法接入桌面独占的会话，请在电脑端释放会话后重试。'
+    }
+  }
   if (provider === 'dsh') {
     if (code === 'conflict') {
       return 'DeepSeek 会话正被占用或无法恢复。请在电脑上关闭该会话后重试。'
@@ -36,12 +55,25 @@ export function isActive(job?: RemoteJob) {
   return job?.state === 'starting' || job?.state === 'running' || job?.state === 'approval'
 }
 
+// 仅对确认没有开始新轮次的 Codex 续聊提供重试，不能重放执行结果未知的任务。
+export function isThreadBlocked(job?: RemoteJob) {
+  return (
+    job?.state === 'failed' &&
+    job.provider !== 'dsh' &&
+    !!job.thread &&
+    !job.turn &&
+    (job.error === 'thread_busy' || job.error === 'thread_active')
+  )
+}
+
 type Target = Pick<Thread, 'id' | 'project'> & { watch?: string }
 type Submission = {
   id: string
   epoch: string
   project: string
   thread?: string
+  forkFromJob?: string
+  queueFromJob?: string
   text: string
 }
 type Guidance = { id: string; epoch: string; turn: string; requestId: string; text: string }
@@ -68,6 +100,7 @@ export function useRemote(
   const [notice, setNotice] = useState('')
   const [disconnected, setDisconnected] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [original, setOriginal] = useState<Submission>()
   const inFlight = useRef<Operation | undefined>(undefined)
   const revision = useRef(0)
   const activeEpoch = useRef('')
@@ -87,6 +120,7 @@ export function useRemote(
     setDisconnected(false)
     setNotice('')
     setDrafts({})
+    setOriginal(undefined)
   }
   function setDraft(target: Target, text: string) {
     const key = draftKey(target, state?.job)
@@ -98,6 +132,7 @@ export function useRemote(
     guidance.current = undefined
     restored.current = ''
     setState(undefined)
+    setOriginal(undefined)
     setDisconnected(false)
   }
   function apply(next: RemoteState) {
@@ -116,12 +151,30 @@ export function useRemote(
     const extra = guidance.current
     const job = next.job
     const sent = last && job?.id === last.id ? last : undefined
+    // 电脑回传的 prompt 可能已脱敏。原始内容仅在当前设备内存保留到本轮启动。
+    setOriginal((old) => {
+      const input = sent ?? old
+      return input &&
+        job &&
+        input.id === job.id &&
+        input.epoch === next.epoch &&
+        input.thread &&
+        input.thread === job.thread &&
+        input.project === job.project &&
+        next.remote.includes(job.project) &&
+        !job.turn &&
+        (isActive(job) || isThreadBlocked(job))
+        ? input
+        : undefined
+    })
     const guided =
       extra && job?.id === extra.id && job.acceptedGuidance?.includes(extra.requestId)
         ? extra
         : undefined
     if (job) {
-      const from = job.project + ':' + (sent ? sent.thread || '' : '@' + job.id)
+      // 继续分支使用独立的临时草稿，绝不把原会话后续输入的内容迁入分支。
+      const from =
+        job.project + ':' + (sent && !sent.forkFromJob ? sent.thread || '' : '@' + job.id)
       const to = job.project + ':' + (job.thread || '@' + job.id)
       const recovered = restored.current
       setDrafts((old) => {
@@ -237,11 +290,15 @@ export function useRemote(
         if (op === 'steer' && !['unavailable', 'timeout'].includes(reason)) {
           guidance.current = undefined
         }
-        recheck = op === 'steer' || ['expired', 'denied', 'busy', 'conflict'].includes(reason)
+        recheck =
+          op === 'steer' ||
+          ['expired', 'denied', 'busy', 'conflict', 'fork_changed'].includes(reason)
         if (op === 'steer' && ['expired', 'conflict'].includes(reason)) {
           setNotice(failures.steer_closed)
         } else if (op === 'steer' && ['unavailable', 'timeout'].includes(reason)) {
           setNotice('暂未确认引导是否送达。请先核对当前进度，避免重复发送。')
+        } else if (op === 'stop' && params && 'withdraw' in params && reason === 'expired') {
+          setNotice('消息已离开等待队列，未撤回，请核对当前状态。')
         } else if (op === 'submit' && reason === 'expired') {
           setNotice('执行授权已更新，请核对最新会话后再发送。')
         } else {
@@ -286,9 +343,41 @@ export function useRemote(
       window.removeEventListener('online', update)
     }
   }, [client, ready, hidden, active, disconnected])
-  function submit(target: Target) {
+  const blocked =
+    state?.job && isThreadBlocked(state.job) && state.remote.includes(state.job.project)
+      ? state.job
+      : undefined
+  const retryPrompt =
+    blocked &&
+    (original?.text ??
+      (/\[(?:密钥)?已隐藏\]|\[已截断\]/.test(blocked.prompt) ? undefined : blocked.prompt))
+  useEffect(() => {
+    if (blocked && retryPrompt) {
+      const key = blocked.project + ':' + blocked.thread
+      // 只在首次获知未发送时恢复一次。轮询不会覆盖手动修改或清空的内容。
+      setDrafts((old) => (old[key] ? old : { ...old, [key]: retryPrompt }))
+    }
+  }, [blocked?.id, retryPrompt])
+  function submit(target: Target, retryId?: string, fork = false, queue = false) {
     const key = draftKey(target, state?.job)
-    const text = drafts[key]?.trim()
+    if (
+      retryId &&
+      (retryId !== blocked?.id ||
+        blocked.project !== target.project ||
+        blocked.thread !== target.id ||
+        disconnected)
+    ) {
+      return
+    }
+    if (fork && (!retryId || blocked?.error !== 'thread_busy' || blocked.canFork !== true)) {
+      return
+    }
+    if (queue && (!retryId || fork || !state?.queue?.includes(target.project))) {
+      return
+    }
+    const queueFromJob = queue ? retryId : undefined
+    const forkFromJob = fork ? retryId : undefined
+    const text = retryId ? retryPrompt : drafts[key]?.trim()
     if (
       !state?.remote.includes(target.project) ||
       !text ||
@@ -311,13 +400,27 @@ export function useRemote(
       last &&
       last.project === target.project &&
       last.thread === thread &&
+      last.forkFromJob === forkFromJob &&
+      last.queueFromJob === queueFromJob &&
       last.text === text &&
       last.epoch === state.epoch
         ? last
-        : { id: uniqueId(), epoch: state.epoch, project: target.project, thread, text }
+        : {
+            id: uniqueId(),
+            epoch: state.epoch,
+            project: target.project,
+            thread,
+            text,
+            ...(forkFromJob ? { forkFromJob } : {}),
+            ...(queueFromJob ? { queueFromJob } : {}),
+          }
     submitted.current = submission
     guidance.current = undefined
-    void request('submit', submission, { key, value: drafts[key], ticket: submission.id })
+    const draft =
+      !fork && (!retryId || drafts[key]?.trim() === text)
+        ? { key, value: drafts[key], ticket: submission.id }
+        : undefined
+    void request('submit', submission, draft)
     return submission.id
   }
   function steer(target: Target, job: RemoteJob) {
@@ -379,6 +482,7 @@ export function useRemote(
     notice,
     pending,
     disconnected,
+    retryPrompt,
     revision,
     clearNotice: () => setNotice(''),
     canRun: (project: string) => !!state?.remote.includes(project),
@@ -390,7 +494,8 @@ export function useRemote(
     refresh,
     reset,
     synchronize,
-    stop: (id: string) => request('stop', { id }),
+    stop: (id: string, withdraw = false) =>
+      request('stop', { id, ...(withdraw ? { withdraw: true } : {}) }),
   }
 }
 export type Remote = ReturnType<typeof useRemote>

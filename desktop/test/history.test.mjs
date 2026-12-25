@@ -297,7 +297,7 @@ test('追问 · 兼容旧版 Codex 线程，拒绝已取消和未绑定的人工
   assert.equal(h.conversation(q, grant), undefined)
 })
 
-test('新消息提醒 · 只在首次收到私信任务或答复时触发，重放、群聊和自己的答复不提醒', (t) => {
+test('新消息提醒 · 群聊、私信、任务与回复首次收到时提醒，重放、示例和自己发送的不提醒', (t) => {
   const h = new History(':memory:', vault)
   t.after(() => h.close())
   const put = (item) => h.write('room', [item])
@@ -312,8 +312,17 @@ test('新消息提醒 · 只在首次收到私信任务或答复时触发，重�
     { peer: row.peer, key: 'reply-' + outgoing.id, title: '收到新回复' },
   ])
   assert.deepEqual(put(response), [])
-  assert.deepEqual(put({ ...row, type: 'chat', id: 'c'.repeat(32) }), [])
-  assert.deepEqual(put({ ...row, hint: 'chat', id: 'd'.repeat(32) }), [])
+  const group = { ...row, type: 'chat', id: 'c'.repeat(32) }
+  const dm = { ...row, hint: 'chat', id: 'd'.repeat(32) }
+  assert.deepEqual(put(group), [
+    { peer: row.peer, key: 'message-' + group.id, title: '收到群消息' },
+  ])
+  assert.deepEqual(put(group), [])
+  assert.deepEqual(put(dm), [{ peer: row.peer, key: 'message-' + dm.id, title: '收到新私信' }])
+  assert.deepEqual(put({ ...dm, intent: 'chat' }), [])
+  assert.deepEqual(put({ ...group, id: '2'.repeat(32), mine: true }), [])
+  assert.deepEqual(put({ ...group, id: '3'.repeat(32), restored: true }), [])
+  assert.deepEqual(put({ ...row, id: '4'.repeat(32), sample: true }), [])
   assert.deepEqual(put({ ...row, restored: true, id: 'e'.repeat(32) }), [])
   const ask = { ...outgoing, id: 'f'.repeat(32) }
   put(ask)
@@ -324,4 +333,17 @@ test('新消息提醒 · 只在首次收到私信任务或答复时触发，重�
     { peer: row.peer, key: 'message-' + followUp.id, title: '收到新的补充或追问' },
   ])
   assert.deepEqual(put(followUp), [])
+})
+
+test('群提醒仅匹配被选中的完整昵称，私信和普通群消息保持原提醒', (t) => {
+  const h = new History(':memory:', vault)
+  t.after(() => h.close())
+  const msg = { ...row, type: 'chat', text: '[提醒 小甲、乙] 请查看' }
+  const title = (room, name, item = msg) =>
+    h.write(room, [item], undefined, undefined, name)[0]?.title
+  assert.equal(title('one', '乙'), '有人在群里提醒你')
+  assert.equal(title('one', '乙'), undefined)
+  assert.equal(title('two', '甲'), '收到群消息')
+  assert.equal(title('four', '乙', { ...msg, text: '[提醒 小甲、乙]' }), '有人在群里提醒你')
+  assert.equal(title('three', '小甲', { ...row, hint: 'chat', text: msg.text }), '收到新私信')
 })

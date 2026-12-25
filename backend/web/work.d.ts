@@ -2,6 +2,7 @@ export const states: Record<string, string>
 export type Panel = {
   show: (id?: string) => Promise<void>
   refresh: (force?: boolean) => Promise<void>
+  relabel: () => void
   destroy: () => void
 }
 export function mountWork(
