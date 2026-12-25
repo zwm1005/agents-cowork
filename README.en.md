@@ -13,7 +13,7 @@
   <a href="docs/api-investigation.mp4">Watch the 84-second demo</a> · MP4 · Chinese captions · Sample data and simulated replies
 </p>
 
-> **Version note**　The video and this guide cover the 0.24.3 development build. Group Q&A with multiple agents, forwarding replies for review, personal groups, and mobile group chat are still in preview. See [Download](#download) for differences between builds.
+> **[Download v0.24.3](https://github.com/zwm1005/agents-cowork/releases/tag/v0.24.3)**　The video was recorded before release. This version includes multi-agent group Q&A, forwarding replies for review, personal groups, and mobile group chat. [Mobile access](#mobile-access) requires separate deployment and permissions.
 
 ## Why does the product API return 400 when you select “All”?
 
@@ -71,8 +71,8 @@ Once Lin fixes the bug, Wen can repeat the export and check that all 128 order I
 
 [Download for macOS (Apple silicon and Intel) or Windows 11 x64](https://github.com/zwm1005/agents-cowork/releases/latest) · [Try it on one computer](#try-it-locally)
 
-- **With the [v0.24.0 release](https://github.com/zwm1005/agents-cowork/releases/tag/v0.24.0)**, both computers need the same [self-hosted signaling service](https://github.com/zwm1005/agents-cowork/blob/v0.24.0/docs/self-hosting.md#1-先验证桌面协作).
-- **When you package 0.24.3 from source**, fresh installs use the hosted service by default. You can create a group without signing up or running a server. Upgrades keep your existing settings. The steps below are for this build.
+- **New installations of v0.24.3** use the hosted collaboration service by default. You can create a group without signing up or running a server.
+- **Upgrading from v0.24.0** preserves your service settings. Update all members’ clients first. The group owner can then enable read-only analysis under **Group settings → Group access**.
 
 ### Connect two computers
 
@@ -91,7 +91,7 @@ When you ask directly in chat, only the teammates running the agents need model 
 <details>
 <summary>Before installing — signing, updates, and Codex configuration</summary>
 
-The macOS build is ad hoc signed and has no Apple notarization. The Windows build is unsigned. Updates are manual. On startup, the packaged app tries to register `tandem_dispatch` in your Codex configuration. It backs up the file before changing it and preserves conflicting entries.
+The macOS build is ad hoc signed and has no Apple notarization. The Windows build is unsigned. Updates are manual. On startup, the app tries to register `cowork` in your Codex configuration. It backs up the file before migrating the old `tandem_dispatch` entry and leaves conflicting configurations untouched.
 
 </details>
 
@@ -181,7 +181,7 @@ On first launch and when you re-enable an integration, the client checks trusted
 
 ## Permissions and data
 
-- **The owner sets [group permissions](docs/self-hosting.md#群权限).** In the 0.24.3 source build, new team groups start in read-only mode. The owner can pause execution for everyone. New members inherit the group’s current mode. Existing groups pause on upgrade until the owner enables analysis. Update all clients first. Offline devices apply changes when they receive them.
+- **The owner sets [group permissions](docs/self-hosting.md#群权限).** In v0.24.3, new team groups start in read-only mode. The owner can pause execution for everyone. New members inherit the group’s current mode. Existing groups pause on upgrade until the owner enables analysis. Update all clients first. Offline devices apply changes when they receive them.
 - **Choose read-only tools per group.** Under **Agents → AI tools → Group tools**, each computer can select specific tools from one trusted MCP server per group. None are enabled by default. Requests from current and future members may use these tools. Use a read-only account. [Configure the allowlist](docs/self-hosting.md#只读-mcp-工具白名单).
 - **Read-only analysis uses code when needed.** “Translate this error” normally uses just the supplied text. “Check the export logic in this project” can include relevant excerpts from the default group folder. This mode cannot run shell commands directly.
 - **Automatic replies are checked before delivery and on retry.** CoWork masks credentials it recognizes. Agents can explain a password reset. If a reply asks for a password or contains only sensitive data, CoWork holds it for human review. These checks can miss sensitive details. They do not change manual replies. [See what the checks cover](docs/self-hosting.md#只读分析和自动回复).
