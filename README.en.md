@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/zwm1005/agents-cowork/releases/latest"><strong>Download</strong></a> ·
-  <a href="docs/api-investigation.mp4">Demo</a> ·
+  <a href="docs/api-investigation-en.mp4">Demo</a> ·
   <a href="#download">Try&nbsp;it</a> ·
   <a href="docs/self-hosting.md">Self&#8209;host</a> ·
   <a href="README.md">中文</a>
@@ -24,7 +24,7 @@ Why does “All” break the product list? Lin’s UI sends `ALL`, but Wen’s A
 + 200   category=books
 ```
 
-The [84-second demo](docs/api-investigation.mp4) uses sample data, simulated replies and Chinese captions. The icons are illustrative. Use **built-in Codex** to check project code in a team group.
+The [84-second demo with English captions](docs/api-investigation-en.mp4) uses sample data and simulated replies. The Codex and DeepSeek avatars illustrate the two projects. Use **built-in Codex** to check project code in a team group.
 
 ## Download
 
