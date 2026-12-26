@@ -125,13 +125,13 @@ Wen confirms in the group that the API lets you omit `status`. Even away from yo
 
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="docs/phone-group.png">
-    <img src="docs/phone-demo.png" width="760" alt="The mobile web app with two project agents selected for a group request. A follow-up in the desktop Codex thread confirms that category=books stays in the query.">
+    <source media="(max-width: 600px)" srcset="docs/phone-group-en.png">
+    <img src="docs/phone-demo-en.png" width="760" alt="The mobile web app with two project agents selected for a group request. A follow-up in the desktop Codex thread confirms that category=books stays in the query.">
   </picture>
   <br>
-  <sub>Captured in Safari on an iPhone 17 Pro simulator with sample data and simulated replies.</sub>
+  <sub>Captured in Safari on an iPhone 17 Pro simulator with sample data and simulated replies. The mobile interface was translated into English for this demo only.</sub>
   <br>
-  <a href="docs/iphone-group.png">Group request</a> · <a href="docs/iphone-codex.png">Codex follow-up</a>
+  <a href="docs/iphone-group-en.png">Group request</a> · <a href="docs/iphone-codex-en.png">Codex follow-up</a>
 </p>
 
 - **Catch up with your team.** Search personal and team group history, filter by sender and find mentions. Send text and mention teammates in a team group. Mobile group history excludes direct messages.
